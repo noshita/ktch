@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+import scipy as sp
 from numpy.testing import assert_array_almost_equal, assert_array_equal
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
@@ -11,6 +12,7 @@ from ktch.landmark import (
     combine_landmarks_and_curves,
     define_curve_sliders,
 )
+from ktch.landmark._kernels import tps_bending_energy_matrix
 
 data_landmark_mosquito_wings = load_landmark_mosquito_wings(as_frame=True)
 data_landmark_mosquito_wings.coords
@@ -510,15 +512,15 @@ def test_gpa_curves_index_out_of_range():
         gpa.fit(X)
 
 
-def test_gpa_surfaces_not_implemented():
-    """Test that surfaces parameter raises NotImplementedError."""
+def test_gpa_surfaces_requires_3d():
+    """Test that surface semilandmarks require n_dim=3."""
     rng = np.random.default_rng(0)
     X = rng.standard_normal((3, 10))
     gpa = GeneralizedProcrustesAnalysis(
         n_dim=2,
         surfaces=np.array([0, 1, 2]),
     )
-    with pytest.raises(NotImplementedError, match="Surface semilandmarks"):
+    with pytest.raises(ValueError, match="require n_dim=3"):
         gpa.fit(X)
 
 
@@ -572,7 +574,9 @@ def test_bending_energy_sliding_reduces_energy():
     be_before = tps_bending_energy(base, specimen)
 
     # Slide
-    slid = gpa._slide_bending_energy(specimen, base, curves)
+    slid = gpa._slide_bending_energy(
+        specimen, tps_bending_energy_matrix(base), curves, None, None
+    )
 
     # Compute bending energy after sliding
     be_after = tps_bending_energy(base, slid)
@@ -602,7 +606,9 @@ def test_bending_energy_sliding_only_moves_sliders():
         sliding_criterion="bending_energy",
     )
 
-    slid = gpa._slide_bending_energy(specimen, base, curves)
+    slid = gpa._slide_bending_energy(
+        specimen, tps_bending_energy_matrix(base), curves, None, None
+    )
 
     # Anchor points (0 and 4) should not move
     assert_array_almost_equal(slid[0], specimen[0])
@@ -791,7 +797,9 @@ def test_sliding_with_reprojection_reduces_energy():
     be_before = tps_bending_energy(base, specimen)
 
     # Slide + reproject (single specimen)
-    x_slid = gpa._slide_bending_energy(specimen, base, curves)
+    x_slid = gpa._slide_bending_energy(
+        specimen, tps_bending_energy_matrix(base), curves, None, None
+    )
     x_slid = gpa._reproject_onto_curves(x_slid, specimen, curves)
 
     be_after = tps_bending_energy(base, x_slid)
@@ -920,7 +928,9 @@ def test_bending_energy_sliding_moves_along_tangent():
     # Compute tangents from specimen (same as _slide_bending_energy does)
     tangents = gpa._compute_tangents(specimen, curves)
 
-    slid = gpa._slide_bending_energy(specimen, base, curves)
+    slid = gpa._slide_bending_energy(
+        specimen, tps_bending_energy_matrix(base), curves, None, None
+    )
 
     slider_idx = curves[:, 1]
     for j, s_idx in enumerate(slider_idx):
@@ -1038,3 +1048,303 @@ def test_gpa_transform_rejects_wrong_n_features():
     X_wrong = rng.standard_normal((5, X.shape[1] + 2))
     with pytest.raises(ValueError):
         gpa.transform(X_wrong)
+
+
+###########################################################
+#
+#   3D surface semilandmarks
+#
+###########################################################
+
+
+def _paraboloid_specimens(n_specimens=6, grid=13, seed=0, noise=0.02):
+    """Synthetic paraboloid specimens with per-specimen surface meshes.
+
+    Four corner points are fixed landmarks; a grid of interior points are
+    surface semilandmarks lying (before noise) on a paraboloid whose
+    curvature varies per specimen.  Each specimen carries its own dense
+    triangulated paraboloid mesh.
+
+    Returns
+    -------
+    X : ndarray, shape (n_specimens, n_landmarks * 3)
+    surfaces : ndarray
+        Surface semilandmark indices.
+    meshes : list of (vertices, faces)
+    n_landmarks : int
+    """
+    rng = np.random.default_rng(seed)
+    xs = np.linspace(-1.0, 1.0, grid)
+    gx, gy = np.meshgrid(xs, xs)
+    p2 = np.column_stack([gx.ravel(), gy.ravel()])
+    corners = [0, grid - 1, grid * (grid - 1), grid * grid - 1]
+    interior = [
+        i * grid + j for i in range(2, grid - 2, 2) for j in range(2, grid - 2, 2)
+    ]
+    n_landmarks = len(corners) + len(interior)
+    surfaces = np.arange(len(corners), n_landmarks)
+
+    faces = sp.spatial.Delaunay(p2).simplices
+    Xs, meshes = [], []
+    for s in range(n_specimens):
+        curv = 0.4 + 0.05 * s
+        z = curv * (p2[:, 0] ** 2 + p2[:, 1] ** 2)
+        V = np.column_stack([p2, z])
+        pts = np.vstack([V[corners], V[interior]])
+        pts = pts + rng.standard_normal(pts.shape) * noise
+        Xs.append(pts.ravel())
+        meshes.append((V, faces))
+    return np.array(Xs), surfaces, meshes, n_landmarks
+
+
+def test_gpa_surfaces_pointcloud_runs():
+    """Mesh-free surface sliding runs and reports the point-cloud source."""
+    X, surfaces, _, n_lm = _paraboloid_specimens()
+    # The mesh-free fallback re-estimates tangent planes from the moving
+    # landmark cloud. It converges to a looser tolerance than the mesh-based
+    # path (cf. geomorph's default tol of 1e-4).
+    gpa = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=200
+    )
+    X_aligned = gpa.fit_transform(X)
+    assert X_aligned.shape == X.shape
+    assert gpa.mu_.shape == (n_lm, 3)
+    assert gpa.surface_tangent_source_ == "pointcloud"
+
+
+def test_gpa_surfaces_mesh_runs():
+    """Mesh-based surface sliding runs and reports the mesh source."""
+    X, surfaces, meshes, n_lm = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces, max_iter=200)
+    X_aligned = gpa.fit_transform(X, meshes=meshes)
+    assert X_aligned.shape == X.shape
+    assert gpa.surface_tangent_source_ == "mesh"
+
+
+def test_gpa_surface_tangent_source_none_without_surfaces():
+    """Without surfaces, the source attribute is None."""
+    X, _, _, _ = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, max_iter=50)
+    gpa.fit(X)
+    assert gpa.surface_tangent_source_ is None
+
+
+def test_gpa_surfaces_mesh_vs_pointcloud_differ():
+    """The mesh path and the mesh-free fallback give different results."""
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    X_pc = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=200
+    ).fit_transform(X)
+    X_mesh = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=200
+    ).fit_transform(X, meshes=meshes)
+    assert not np.allclose(X_pc, X_mesh)
+
+
+def test_gpa_surfaces_mesh_reprojects_onto_surface():
+    """After a mesh-based iteration, surface points lie on the mesh surface."""
+    from ktch.landmark._geometry import (
+        bootstrap_seed_faces,
+        build_face_adjacency,
+        build_vertex_faces,
+        nearest_points_on_mesh,
+    )
+
+    X, surfaces, meshes, n_lm = _paraboloid_specimens(n_specimens=1, seed=7)
+    x = X[0].reshape(n_lm, 3)
+    V, F = meshes[0]
+
+    # Center and scale like GPA; the mesh follows the same transform.
+    mean = x.mean(axis=0)
+    xc = x - mean
+    size = centroid_size(xc)
+    xc = xc / size
+    Vc = (V - mean) / size
+    vertex_faces = build_vertex_faces(F, len(Vc))
+    face_adjacency = build_face_adjacency(F)
+    seed_faces = bootstrap_seed_faces(xc[surfaces], Vc, F, vertex_faces=vertex_faces)
+
+    # Use the centered, scaled specimen as its own consensus.
+    mu = xc.copy()
+
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces)
+    Lk_inv = tps_bending_energy_matrix(mu)
+    x_slid, _, V_next, _, _ = gpa._iterate_single_semilandmark(
+        xc,
+        None,
+        (Vc, F, vertex_faces, face_adjacency),
+        seed_faces,
+        mu,
+        Lk_inv,
+        None,
+        surfaces,
+    )
+
+    proj = nearest_points_on_mesh(x_slid[surfaces], V_next, F)
+    residual = np.linalg.norm(x_slid[surfaces] - proj, axis=1)
+    assert residual.max() < 1e-9
+
+
+def test_gpa_curves_and_surfaces_combined():
+    """Curves and surfaces slide together in one system."""
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    curves = define_curve_sliders([0, 1, 2, 3])  # sliders 1, 2 among corners
+    gpa = GeneralizedProcrustesAnalysis(
+        n_dim=3, curves=curves, surfaces=surfaces, max_iter=200
+    )
+    X_aligned = gpa.fit_transform(X, meshes=meshes)
+    assert X_aligned.shape == X.shape
+    assert gpa.surface_tangent_source_ == "mesh"
+
+
+def test_gpa_surfaces_procrustes_distance():
+    """Procrustes-distance criterion works for surface semilandmarks."""
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(
+        n_dim=3,
+        surfaces=surfaces,
+        sliding_criterion="procrustes_distance",
+        tol=1e-4,
+        max_iter=200,
+    )
+    X_aligned = gpa.fit_transform(X, meshes=meshes)
+    assert X_aligned.shape == X.shape
+
+
+def test_surface_slide_reduces_bending_energy():
+    """Bending-energy sliding does not increase bending energy."""
+    from ktch.landmark._geometry import surface_tangent_planes_pointcloud
+    from ktch.landmark._kernels import tps_bending_energy
+
+    X, surfaces, _, n_lm = _paraboloid_specimens(n_specimens=1, seed=3, noise=0.0)
+    mu = X[0].reshape(n_lm, 3)
+    mu = mu - mu.mean(axis=0)
+    mu = mu / centroid_size(mu)
+
+    rng = np.random.default_rng(11)
+    specimen = mu.copy()
+    specimen[surfaces] += rng.standard_normal((len(surfaces), 3)) * 0.05
+
+    planes = surface_tangent_planes_pointcloud(specimen, surfaces)
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces)
+    Lk_inv = tps_bending_energy_matrix(mu)
+    slid = gpa._slide_bending_energy(specimen, Lk_inv, None, surfaces, planes)
+
+    be_before = tps_bending_energy(mu, specimen)
+    be_after = tps_bending_energy(mu, slid)
+    assert be_after < be_before
+
+
+@pytest.mark.parametrize("n_jobs", [None, 2])
+def test_gpa_surfaces_njobs_determinism_pointcloud(n_jobs):
+    X, surfaces, _, _ = _paraboloid_specimens()
+    baseline = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=100, n_jobs=None
+    ).fit_transform(X)
+    result = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=100, n_jobs=n_jobs
+    ).fit_transform(X)
+    assert_array_almost_equal(result, baseline)
+
+
+@pytest.mark.parametrize("n_jobs", [None, 2])
+def test_gpa_surfaces_njobs_determinism_mesh(n_jobs):
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    baseline = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, max_iter=100, n_jobs=None
+    ).fit_transform(X, meshes=meshes)
+    result = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, max_iter=100, n_jobs=n_jobs
+    ).fit_transform(X, meshes=meshes)
+    assert_array_almost_equal(result, baseline)
+
+
+def test_gpa_meshes_without_surfaces_raises():
+    X, _, meshes, _ = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, max_iter=10)
+    with pytest.raises(ValueError, match="no surfaces"):
+        gpa.fit(X, meshes=meshes)
+
+
+def test_gpa_meshes_wrong_length_raises():
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces, max_iter=10)
+    with pytest.raises(ValueError, match="entries but there are"):
+        gpa.fit(X, meshes=meshes[:-1])
+
+
+def test_gpa_meshes_non_triangular_raises():
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    V, F = meshes[0]
+    quad_faces = np.hstack([F, F[:, :1]])  # (n_faces, 4)
+    bad = [(V, quad_faces)] + meshes[1:]
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces, max_iter=10)
+    with pytest.raises(ValueError, match="triangular"):
+        gpa.fit(X, meshes=bad)
+
+
+def test_gpa_curve_surface_overlap_raises():
+    X, surfaces, _, _ = _paraboloid_specimens()
+    # A surface index also declared as a curve slider.
+    curves = np.array([[0, surfaces[0], 1]])
+    gpa = GeneralizedProcrustesAnalysis(
+        n_dim=3, curves=curves, surfaces=surfaces, max_iter=10
+    )
+    with pytest.raises(ValueError, match="single role"):
+        gpa.fit(X)
+
+
+def test_gpa_pipeline_metadata_routing_meshes():
+    """Metadata routing of meshes through a Pipeline."""
+    import sklearn
+    from sklearn.decomposition import PCA
+    from sklearn.pipeline import Pipeline
+
+    X, surfaces, meshes, _ = _paraboloid_specimens()
+    with sklearn.config_context(enable_metadata_routing=True):
+        gpa = GeneralizedProcrustesAnalysis(
+            n_dim=3, surfaces=surfaces, tol=1e-4, max_iter=100
+        ).set_fit_request(meshes=True)
+        pipe = Pipeline([("gpa", gpa), ("pca", PCA(n_components=2))])
+        result = pipe.fit_transform(X, meshes=meshes)
+        assert result.shape == (len(X), 2)
+        assert gpa.surface_tangent_source_ == "mesh"
+
+
+def test_gpa_semilandmarks_size_and_shape_not_implemented():
+    """Semilandmark sliding with scaling=False raises NotImplementedError."""
+    X3d, surfaces, _, _ = _paraboloid_specimens()
+    gpa = GeneralizedProcrustesAnalysis(
+        n_dim=3, surfaces=surfaces, scaling=False, max_iter=10
+    )
+    with pytest.raises(NotImplementedError, match="size-and-shape"):
+        gpa.fit(X3d)
+
+    # Same for curves.
+    curves = define_curve_sliders([0, 1, 2, 3, 4])
+    gpa_c = GeneralizedProcrustesAnalysis(
+        n_dim=2, curves=curves, scaling=False, max_iter=10
+    )
+    with pytest.raises(NotImplementedError, match="size-and-shape"):
+        gpa_c.fit(X)
+
+
+def test_gpa_meshes_zero_faces_raises():
+    """A mesh with no faces raises a clear ValueError."""
+    X3d, surfaces, meshes, _ = _paraboloid_specimens()
+    V, _ = meshes[0]
+    empty_faces = np.zeros((0, 3), dtype=np.intp)
+    bad = [(V, empty_faces)] + meshes[1:]
+    gpa = GeneralizedProcrustesAnalysis(n_dim=3, surfaces=surfaces, max_iter=10)
+    with pytest.raises(ValueError, match="no faces"):
+        gpa.fit(X3d, meshes=bad)
+
+
+def test_gpa_empty_surfaces_runs_as_plain_gpa():
+    """An empty surfaces array is treated as 'no surfaces' (no n_dim=3 error)."""
+    # 2D data with an empty surfaces array should behave like plain GPA.
+    gpa = GeneralizedProcrustesAnalysis(n_dim=2, surfaces=np.array([], dtype=int))
+    result = gpa.fit_transform(X)
+    baseline = GeneralizedProcrustesAnalysis(n_dim=2).fit_transform(X)
+    assert_array_almost_equal(result, baseline)
+    assert gpa.surface_tangent_source_ is None

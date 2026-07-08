@@ -26,6 +26,14 @@ from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from ._geometry import (
+    bootstrap_seed_faces,
+    build_face_adjacency,
+    build_vertex_faces,
+    nearest_points_on_mesh_bfs,
+    surface_tangent_planes_mesh_bfs,
+    surface_tangent_planes_pointcloud,
+)
 from ._kernels import tps_bending_energy_matrix
 
 logger = logging.getLogger(__name__)
@@ -66,15 +74,20 @@ class GeneralizedProcrustesAnalysis(
         Each row specifies ``[before_index, slider_index, after_index]``
         defining the sliding direction along the curve tangent.
 
-    surfaces: array-like, shape (n_surface, 3), default=None
-        Surface semilandmark topology matrix.
-        Each row specifies ``[patch_id, landmark_index, normal_anchor_index]``
-        where `patch_id` identifies the surface patch,
-        `landmark_index` is the semilandmark to slide,
-        and `normal_anchor_index` is a nearby fixed landmark
-        used to orient the local tangent plane.
-
-        Currently not implemented; will raise `NotImplementedError` if provided.
+    surfaces: array-like, shape (n_surface,), default=None
+        Surface semilandmark indices.  A 1-D array listing which rows of the
+        configuration are surface semilandmarks; these slide within a local
+        tangent plane (two degrees of freedom).  The tangent plane at each
+        surface semilandmark is estimated by local principal component
+        analysis: from the surrounding vertices of the specimen mesh when a
+        mesh is supplied via the ``meshes`` argument of :meth:`fit` /
+        :meth:`fit_transform` (the mesh-based path, faithful to
+        [Gunz_2005]_), or from the nearest points of the landmark
+        configuration itself when no mesh is supplied (a mesh-free
+        fallback).  Surface semilandmark indices must be disjoint from the
+        curve slider indices in ``curves``.  Semilandmark sliding is
+        supported only in shape mode; using ``curves``/``surfaces`` with
+        ``scaling=False`` raises ``NotImplementedError``.
 
     sliding_criterion: str, default='bending_energy'
         - 'bending_energy': Minimize thin-plate spline bending energy
@@ -88,6 +101,12 @@ class GeneralizedProcrustesAnalysis(
     mu_: ndarray, shape (n_landmarks, n_dim)
         The mean shape of the aligned shapes. Set after fitting.
 
+    surface_tangent_source_ : {'mesh', 'pointcloud'} or None
+        Which surface tangent-plane source was used during fitting.
+        ``'mesh'`` when surface semilandmarks were slid against supplied
+        meshes, ``'pointcloud'`` for the mesh-free fallback, and ``None``
+        when no surface semilandmarks were used.  Set after fitting.
+
     Notes
     -----
     GPA for shape involves translating, rotating, and scaling the configurations
@@ -100,6 +119,16 @@ class GeneralizedProcrustesAnalysis(
     criterion (bending energy or Procrustes distance) during each GPA iteration
     [Bookstein_1997]_, [Gunz_2013]_.
 
+    Surface semilandmarks (the `surfaces` parameter) slide within a local
+    tangent plane (two degrees of freedom); curve and surface semilandmarks
+    are combined into a single constraint system and slid together at each
+    iteration [Gunz_2005]_.  When per-specimen meshes are supplied, each
+    slid surface semilandmark is reprojected onto its mesh surface after
+    sliding (the closest point on the triangular mesh), keeping it on the
+    measured surface; without a mesh, no reprojection is performed and
+    surface semilandmarks may drift slightly off the surface for strongly
+    curved regions.
+
     References
     ----------
     .. [Gower_1975] Gower, J.C., 1975. Generalized procrustes analysis.
@@ -108,6 +137,10 @@ class GeneralizedProcrustesAnalysis(
        Analysis of Shape. J Royal Stat Soc B 53, 285-321.
     .. [Bookstein_1997] Bookstein, F.L., 1997. Landmark methods for forms
        without landmarks. Medical Image Analysis 1, 225-243.
+    .. [Gunz_2005] Gunz, P., Mitteroecker, P., Bookstein, F.L., 2005.
+       Semilandmarks in Three Dimensions. In: Slice, D.E. (Ed.), Modern
+       Morphometrics in Physical Anthropology. Developments in Primatology:
+       Progress and Prospects. Springer, pp. 73-98.
     .. [Gunz_2013] Gunz, P., Mitteroecker, P., 2013. Semilandmarks: a method
        for quantifying curves and surfaces. Hystrix 24, 103-109.
 
@@ -145,18 +178,22 @@ class GeneralizedProcrustesAnalysis(
         ------
         ValueError
             If parameters are invalid.
-        NotImplementedError
-            If surfaces are specified (not yet implemented).
         """
-        if self.surfaces is not None:
-            raise NotImplementedError("Surface semilandmarks are not yet implemented. ")
-
         if self.sliding_criterion not in ["bending_energy", "procrustes_distance"]:
             raise ValueError(
                 f"sliding_criterion must be 'bending_energy' or 'procrustes_distance', "
                 f"got '{self.sliding_criterion}'."
             )
 
+        has_curves = self.curves is not None and len(np.asarray(self.curves)) > 0
+        has_surfaces = self.surfaces is not None and len(np.asarray(self.surfaces)) > 0
+        if not self.scaling and (has_curves or has_surfaces):
+            raise NotImplementedError(
+                "Semilandmark sliding (curves/surfaces) is not implemented for "
+                "size-and-shape mode (scaling=False); use scaling=True."
+            )
+
+        curve_slider_indices = np.array([], dtype=np.intp)
         if self.curves is not None:
             curves = np.asarray(self.curves)
             if curves.ndim != 2 or curves.shape[1] != 3:
@@ -170,14 +207,106 @@ class GeneralizedProcrustesAnalysis(
                     f"got range [{curves.min()}, {curves.max()}]."
                 )
 
-            slider_indices = curves[:, 1]
-            if len(slider_indices) != len(np.unique(slider_indices)):
+            curve_slider_indices = curves[:, 1]
+            if len(curve_slider_indices) != len(np.unique(curve_slider_indices)):
                 raise ValueError(
                     "Duplicate slider indices found in curves. "
                     "Each semilandmark can only be a slider in one curve segment."
                 )
 
-    def fit(self, X: npt.ArrayLike, y=None) -> GeneralizedProcrustesAnalysis:
+        if self.surfaces is not None:
+            surfaces = np.asarray(self.surfaces)
+            if surfaces.ndim != 1:
+                raise ValueError(
+                    f"surfaces must be a 1-D array of landmark indices, "
+                    f"got shape {surfaces.shape}."
+                )
+            # An empty surfaces array is equivalent to "no surfaces"; skip the
+            # remaining checks (matching how _fit_shape treats it).
+            if len(surfaces) > 0:
+                if self.n_dim != 3:
+                    raise ValueError(
+                        "Surface semilandmarks require n_dim=3; "
+                        f"got n_dim={self.n_dim}."
+                    )
+                if surfaces.min() < 0 or surfaces.max() >= n_landmarks:
+                    raise ValueError(
+                        f"surfaces indices must be in range [0, {n_landmarks - 1}], "
+                        f"got range [{surfaces.min()}, {surfaces.max()}]."
+                    )
+                if len(surfaces) != len(np.unique(surfaces)):
+                    raise ValueError(
+                        "Duplicate surface semilandmark indices found in surfaces."
+                    )
+                overlap = np.intersect1d(curve_slider_indices, surfaces)
+                if len(overlap) > 0:
+                    raise ValueError(
+                        f"Indices {overlap.tolist()} appear as both curve sliders "
+                        f"and surface semilandmarks; each semilandmark must have a "
+                        f"single role."
+                    )
+
+    def _validate_meshes(self, meshes, n_specimen, n_dim):
+        """Validate per-specimen surface meshes.
+
+        Parameters
+        ----------
+        meshes : list of (vertices, faces) or None
+            Per-specimen triangular surface meshes.
+        n_specimen : int
+            Number of specimens.
+        n_dim : int
+            Spatial dimension.
+
+        Raises
+        ------
+        ValueError
+            If meshes are provided without surfaces, have the wrong length,
+            or contain malformed vertices/faces.
+        """
+        if meshes is None:
+            return
+
+        if self.surfaces is None:
+            raise ValueError(
+                "meshes were provided but no surfaces are defined; meshes are "
+                "only used to constrain surface semilandmarks."
+            )
+        if len(meshes) != n_specimen:
+            raise ValueError(
+                f"meshes has {len(meshes)} entries but there are {n_specimen} "
+                f"specimens."
+            )
+        for i, mesh in enumerate(meshes):
+            try:
+                vertices, faces = mesh
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"meshes[{i}] must be a (vertices, faces) pair."
+                ) from exc
+            vertices = np.asarray(vertices)
+            faces = np.asarray(faces)
+            if vertices.ndim != 2 or vertices.shape[1] != n_dim:
+                raise ValueError(
+                    f"meshes[{i}] vertices must have shape (n_vertices, {n_dim}), "
+                    f"got {vertices.shape}."
+                )
+            if faces.ndim != 2 or faces.shape[1] != 3:
+                raise ValueError(
+                    f"meshes[{i}] faces must have shape (n_faces, 3) (triangular), "
+                    f"got {faces.shape}."
+                )
+            if faces.size == 0:
+                raise ValueError(f"meshes[{i}] has no faces.")
+            if faces.min() < 0 or faces.max() >= len(vertices):
+                raise ValueError(
+                    f"meshes[{i}] face indices must be in range "
+                    f"[0, {len(vertices) - 1}]."
+                )
+
+    def fit(
+        self, X: npt.ArrayLike, y=None, meshes=None
+    ) -> GeneralizedProcrustesAnalysis:
         """Fit GPA by computing the mean shape from training data.
 
         Parameters
@@ -185,13 +314,20 @@ class GeneralizedProcrustesAnalysis(
         X : array-like, shape (n_specimens, n_landmarks * n_dim)
             Configurations to be aligned.
         y : ignored
+        meshes : list of (vertices, faces), optional
+            Per-specimen triangular surface meshes used to constrain surface
+            semilandmarks (see the ``surfaces`` parameter).  ``meshes[i]``
+            corresponds to specimen ``X[i]``: ``vertices`` has shape
+            ``(n_vertices_i, n_dim)`` and ``faces`` has shape
+            ``(n_faces_i, 3)``.  When omitted, surface semilandmarks use the
+            mesh-free fallback.
 
         Returns
         -------
         self : object
             Returns the instance itself.
         """
-        self._fit_gpa(X)
+        self._fit_gpa(X, meshes=meshes)
         return self
 
     def transform(self, X: npt.ArrayLike, y=None) -> npt.ArrayLike:
@@ -222,20 +358,61 @@ class GeneralizedProcrustesAnalysis(
 
         return X_aligned.reshape(n_specimen, n_landmarks * n_dim)
 
-    def _fit_shape(self, X):
-        X_ = np.array(X, dtype=np.float64, copy=True)
-        X_ = self._center(X_)
-        X_ = self._scale(X_)
+    def _fit_shape(self, X, meshes=None):
+        X_orig = np.array(X, dtype=np.float64, copy=True)
+        # Per-specimen centering translation and centroid size; meshes must
+        # follow the exact same similarity transform as the landmarks so that
+        # surface semilandmarks stay aligned with their surface.
+        means = np.array([np.mean(x, axis=0) for x in X_orig])
+        X_ = X_orig - means[:, None, :]
+        sizes = np.array([centroid_size(x) for x in X_])
+        X_ = X_ / sizes[:, None, None]
         mu = np.sum(X_, axis=0) / len(X_)
         mu = mu / centroid_size(mu)
         logger.debug("mu: %s, centroid_size(mu): %s", mu, centroid_size(mu))
 
         curves = None
         if self.curves is not None:
-            curves = np.asarray(self.curves)
+            curves = np.asarray(self.curves, dtype=np.intp)
+        surfaces = None
+        if self.surfaces is not None and len(np.asarray(self.surfaces)) > 0:
+            surfaces = np.asarray(self.surfaces, dtype=np.intp)
+
+        has_semilandmarks = curves is not None or surfaces is not None
 
         # Store original curve geometry for re-projection.
         X_curve_geom = X_.copy() if curves is not None else None
+
+        # Per-specimen mesh state.  Vertices are carried through the same
+        # transforms as X_; faces and vertex-face adjacency are topology and
+        # stay constant across iterations.
+        use_mesh = surfaces is not None and meshes is not None
+        if use_mesh:
+            V_current = [
+                (np.asarray(V, dtype=np.float64) - means[i]) / sizes[i]
+                for i, (V, F) in enumerate(meshes)
+            ]
+            faces_list = [np.asarray(F, dtype=np.intp) for (V, F) in meshes]
+            vertex_faces_list = [
+                build_vertex_faces(faces_list[i], len(V_current[i]))
+                for i in range(len(meshes))
+            ]
+            face_adjacency_list = [
+                build_face_adjacency(faces_list[i]) for i in range(len(meshes))
+            ]
+            # Seed the topological engine from each specimen's initial
+            # on-surface semilandmark positions; X_ and V_current share the
+            # same per-specimen centering/scaling frame.  Later iterations
+            # track the seed face by adjacency (see nearest_points_on_mesh_bfs).
+            seed_faces_list = [
+                bootstrap_seed_faces(
+                    X_[i][surfaces],
+                    V_current[i],
+                    faces_list[i],
+                    vertex_faces=vertex_faces_list[i],
+                )
+                for i in range(len(meshes))
+            ]
 
         diff_disp = np.inf
         total_disp_prev = np.inf
@@ -243,22 +420,40 @@ class GeneralizedProcrustesAnalysis(
             if diff_disp <= self.tol:
                 break
 
-            if curves is not None:
-                # GPA with semilandmarks
-                if self.sliding_criterion == "procrustes_distance":
-                    slide_func = self._slide_procrustes
-                else:
-                    slide_func = self._slide_bending_energy
+            if has_semilandmarks:
+                # Bending-energy matrix from the current consensus, built once
+                # per iteration and shared across all specimens.
+                Lk_inv = None
+                if self.sliding_criterion == "bending_energy":
+                    Lk_inv = tps_bending_energy_matrix(mu)
 
                 results = Parallel(n_jobs=self.n_jobs)(
                     delayed(self._iterate_single_semilandmark)(
-                        X_[i], X_curve_geom[i], mu, curves, slide_func
+                        X_[i],
+                        X_curve_geom[i] if X_curve_geom is not None else None,
+                        (
+                            V_current[i],
+                            faces_list[i],
+                            vertex_faces_list[i],
+                            face_adjacency_list[i],
+                        )
+                        if use_mesh
+                        else None,
+                        seed_faces_list[i] if use_mesh else None,
+                        mu,
+                        Lk_inv,
+                        curves,
+                        surfaces,
                     )
                     for i in range(len(X_))
                 )
                 X_ = np.array([r[0] for r in results])
-                X_curve_geom = np.array([r[1] for r in results])
-                total_disp = sum(r[2] for r in results)
+                if X_curve_geom is not None:
+                    X_curve_geom = np.array([r[1] for r in results])
+                if use_mesh:
+                    V_current = [r[2] for r in results]
+                    seed_faces_list = [r[4] for r in results]
+                total_disp = sum(r[3] for r in results)
             else:
                 # GPA (without semilandmarks)
                 results = Parallel(n_jobs=self.n_jobs)(
@@ -320,7 +515,7 @@ class GeneralizedProcrustesAnalysis(
 
         return X_
 
-    def fit_transform(self, X, y=None):
+    def fit_transform(self, X, y=None, meshes=None):
         """Run GPA and return the aligned configurations.
 
         Parameters
@@ -328,21 +523,26 @@ class GeneralizedProcrustesAnalysis(
         X : array-like, shape (n_specimens, n_landmarks * n_dim)
             Configurations to be aligned.
         y : ignored
+        meshes : list of (vertices, faces), optional
+            Per-specimen triangular surface meshes constraining surface
+            semilandmarks.  See :meth:`fit`.
 
         Returns
         -------
         X_aligned : ndarray, shape (n_specimens, n_landmarks * n_dim)
             Aligned configurations.
         """
-        return self._fit_gpa(X)
+        return self._fit_gpa(X, meshes=meshes)
 
-    def _fit_gpa(self, X):
+    def _fit_gpa(self, X, meshes=None):
         """Validate input, run GPA convergence, and return aligned data.
 
         Parameters
         ----------
         X : array-like, shape (n_specimens, n_landmarks * n_dim)
             Configurations to be aligned.
+        meshes : list of (vertices, faces), optional
+            Per-specimen triangular surface meshes.
 
         Returns
         -------
@@ -361,6 +561,8 @@ class GeneralizedProcrustesAnalysis(
         self._validate_semilandmark_params(n_landmarks)
 
         n_specimen = len(X_)
+        self._validate_meshes(meshes, n_specimen, n_dim)
+
         X_3d = X_.reshape(n_specimen, n_landmarks, n_dim)
 
         cs = np.array([centroid_size(x) for x in X_3d])
@@ -371,8 +573,15 @@ class GeneralizedProcrustesAnalysis(
                 f"(all landmarks coincide). GPA requires non-degenerate configurations."
             )
 
+        has_surfaces = self.surfaces is not None and len(np.asarray(self.surfaces)) > 0
+        use_mesh = has_surfaces and meshes is not None and self.scaling
+        if has_surfaces:
+            self.surface_tangent_source_ = "mesh" if use_mesh else "pointcloud"
+        else:
+            self.surface_tangent_source_ = None
+
         if self.scaling:
-            X_aligned = self._fit_shape(X_3d)
+            X_aligned = self._fit_shape(X_3d, meshes=meshes if use_mesh else None)
         else:
             X_aligned = self._fit_size_and_shape(X_3d)
 
@@ -422,31 +631,108 @@ class GeneralizedProcrustesAnalysis(
         disp = np.sum((x_rotated - mu) ** 2)
         return x_rotated, disp
 
-    def _iterate_single_semilandmark(self, x, x_curve_geom, mu, curves, slide_func):
-        # Rotate
+    def _iterate_single_semilandmark(
+        self, x, x_curve_geom, mesh, seed_faces, mu, Lk_inv, curves, surfaces
+    ):
+        """Rotate, slide, and reproject a single specimen for one iteration.
+
+        Parameters
+        ----------
+        x : ndarray, shape (n_landmarks, n_dim)
+            Current configuration.
+        x_curve_geom : ndarray or None
+            Original curve geometry (for curve reprojection), or None.
+        mesh : tuple or None
+            ``(vertices, faces, vertex_faces, face_adjacency)`` for the
+            specimen's surface mesh, in the same frame as ``x``, or None for
+            the mesh-free path.
+        seed_faces : ndarray or None
+            Face each surface semilandmark currently sits on (the seed for the
+            topological tangent/reprojection engine), or None.
+        mu : ndarray, shape (n_landmarks, n_dim)
+            Current consensus.
+        Lk_inv : ndarray or None
+            Bending-energy matrix from ``mu`` (bending-energy criterion), or
+            None for the Procrustes-distance criterion.
+        curves : ndarray or None
+            Curve topology matrix ``[before, slider, after]``.
+        surfaces : ndarray or None
+            Surface semilandmark indices.
+
+        Returns
+        -------
+        x_slid : ndarray, shape (n_landmarks, n_dim)
+            Slid, reprojected, centered, and scaled configuration.
+        x_cg_rot : ndarray or None
+            Transformed curve geometry for the next iteration.
+        mesh_next : ndarray or None
+            Transformed mesh vertices for the next iteration.  Only the
+            vertices are carried, since the faces and their adjacency are
+            topology and stay constant.
+        disp : float
+            Procrustes displacement to the consensus before sliding.
+        new_seed_faces : ndarray or None
+            Updated seed faces after reprojection, for the next iteration.
+        """
+        # Rotate to the consensus.
         R, _ = sp.linalg.orthogonal_procrustes(x, mu)
         x_rot = x @ R
-        x_cg_rot = x_curve_geom @ R
         disp = np.sum((x_rot - mu) ** 2)
-        # Slide and reproject
-        x_slid = slide_func(x_rot, mu, curves)
-        x_slid = self._reproject_onto_curves(x_slid, x_cg_rot, curves)
-        # Center and scale
+
+        x_cg_rot = x_curve_geom @ R if x_curve_geom is not None else None
+
+        # Surface tangent planes (from the mesh when available, else from the
+        # sparse landmark cloud) and, for the mesh path, a KD-tree reused for
+        # both tangent estimation and reprojection.
+        surface_planes = None
+        V_rot = faces = face_adjacency = None
+        new_seed_faces = seed_faces
+        if surfaces is not None:
+            if mesh is not None:
+                V_rot = mesh[0] @ R
+                faces = mesh[1]
+                face_adjacency = mesh[3]
+                # Tangent planes from a local PCA over the connected mesh patch
+                # around each point (no cross-sheet Euclidean leakage), computed
+                # at the point's current position so the estimate stays a
+                # continuous function of position (needed for convergence).
+                surface_planes = surface_tangent_planes_mesh_bfs(
+                    x_rot[surfaces], seed_faces, V_rot, faces, face_adjacency
+                )
+            else:
+                surface_planes = surface_tangent_planes_pointcloud(x_rot, surfaces)
+
+        # Slide all semilandmarks at once.
+        if self.sliding_criterion == "procrustes_distance":
+            x_slid = self._slide_procrustes(x_rot, mu, curves, surfaces, surface_planes)
+        else:
+            x_slid = self._slide_bending_energy(
+                x_rot, Lk_inv, curves, surfaces, surface_planes
+            )
+
+        # Reproject each slider onto its constraint manifold.
+        if curves is not None:
+            x_slid = self._reproject_onto_curves(x_slid, x_cg_rot, curves)
+        if surfaces is not None and mesh is not None:
+            x_slid[surfaces], new_seed_faces = nearest_points_on_mesh_bfs(
+                x_slid[surfaces], V_rot, faces, seed_faces, face_adjacency
+            )
+
+        # Center and scale; the curve geometry and mesh follow the same
+        # similarity transform.
         center = np.mean(x_slid, axis=0)
-        x_slid = x_slid - center
-        x_cg_rot = x_cg_rot - center
-        cs = centroid_size(x_slid)
-        x_slid = x_slid / cs
-        x_cg_rot = x_cg_rot / cs
-        return x_slid, x_cg_rot, disp
+        cs = centroid_size(x_slid - center)
+        x_slid = (x_slid - center) / cs
+        if x_cg_rot is not None:
+            x_cg_rot = (x_cg_rot - center) / cs
+        mesh_next = None
+        if V_rot is not None:
+            mesh_next = (V_rot - center) / cs
+        return x_slid, x_cg_rot, mesh_next, disp, new_seed_faces
 
     def _center(self, X):
         X_centered = np.array([x - np.mean(x, axis=0) for x in X])
         return X_centered
-
-    def _scale(self, X):
-        X_scaled = np.array([x / centroid_size(x) for x in X])
-        return X_scaled
 
     def _compute_tangents(self, X, curves):
         """Compute tangent directions for curve semilandmarks.
@@ -473,8 +759,64 @@ class GeneralizedProcrustesAnalysis(
 
         return tangents
 
-    def _slide_procrustes(self, X, reference, curves):
+    def _build_constraint_matrix(self, X, curves, surfaces, surface_planes):
+        """Build the combined sliding-constraint matrix U.
+
+        Each curve semilandmark contributes one column (its tangent
+        direction); each surface semilandmark contributes two columns (the
+        two tangent-plane directions ``v`` and ``w``).  Coordinates are
+        stacked as ``[all x, all y, all z]``, matching ``X.T.ravel()``.
+
+        Parameters
+        ----------
+        X : ndarray, shape (n_landmarks, n_dim)
+            Current configuration.
+        curves : ndarray or None
+            Curve topology matrix ``[before, slider, after]``.
+        surfaces : ndarray or None
+            Surface semilandmark indices.
+        surface_planes : ndarray or None, shape (n_surface, 2, n_dim)
+            Tangent-plane bases ``(v, w)`` per surface semilandmark.
+
+        Returns
+        -------
+        U : ndarray, shape (n_landmarks * n_dim, n_curve + 2 * n_surface)
+            Combined constraint matrix.  Columns are ordered
+            ``[curve tangents | surface v | surface w]``.
+        """
+        k = len(X)
+        n_dim = X.shape[1]
+        n_curve = 0 if curves is None else len(curves)
+        n_surf = 0 if surfaces is None else len(surfaces)
+        U = np.zeros((k * n_dim, n_curve + 2 * n_surf))
+
+        if curves is not None:
+            tangents = self._compute_tangents(X, curves)
+            slider_idx = curves[:, 1]
+            for j in range(n_curve):
+                s = slider_idx[j]
+                for d in range(n_dim):
+                    U[d * k + s, j] = tangents[j, d]
+
+        if surfaces is not None:
+            base = n_curve
+            for j in range(n_surf):
+                s = surfaces[j]
+                v = surface_planes[j, 0]
+                w = surface_planes[j, 1]
+                for d in range(n_dim):
+                    U[d * k + s, base + j] = v[d]
+                    U[d * k + s, base + n_surf + j] = w[d]
+
+        return U
+
+    def _slide_procrustes(self, X, reference, curves, surfaces, surface_planes):
         """Slide semilandmarks to minimize Procrustes distance to reference.
+
+        Curve semilandmarks are moved along their tangent line (one degree
+        of freedom); surface semilandmarks are moved within their tangent
+        plane (two degrees of freedom).  Each slider is projected
+        independently.
 
         Parameters
         ----------
@@ -482,79 +824,80 @@ class GeneralizedProcrustesAnalysis(
             Single configuration to slide.
         reference : ndarray, shape (n_landmarks, n_dim)
             Reference configuration (usually mean shape).
-        curves : ndarray, shape (n_sliders, 3)
-            Topology matrix [before, slider, after].
+        curves : ndarray or None, shape (n_sliders, 3)
+            Curve topology matrix ``[before, slider, after]``.
+        surfaces : ndarray or None, shape (n_surface,)
+            Surface semilandmark indices.
+        surface_planes : ndarray or None, shape (n_surface, 2, n_dim)
+            Tangent-plane bases ``(v, w)`` per surface semilandmark.
 
         Returns
         -------
         X_slid : ndarray, shape (n_landmarks, n_dim)
-            Configuration with sliders moved along tangents.
+            Configuration with sliders moved toward the reference.
         """
         X_slid = X.copy()
-        slider_idx = curves[:, 1]
 
-        tangents = self._compute_tangents(X_slid, curves)
+        if curves is not None:
+            slider_idx = curves[:, 1]
+            tangents = self._compute_tangents(X_slid, curves)
+            displacements = reference[slider_idx] - X_slid[slider_idx]
+            dot_products = np.sum(displacements * tangents, axis=1, keepdims=True)
+            X_slid[slider_idx] += dot_products * tangents
 
-        displacements = reference[slider_idx] - X_slid[slider_idx]
-
-        # Project displacement onto tangent: d_parallel = (d · t) * t
-        dot_products = np.sum(displacements * tangents, axis=1, keepdims=True)
-        parallel_displacements = dot_products * tangents
-
-        X_slid[slider_idx] += parallel_displacements
+        if surfaces is not None:
+            v = surface_planes[:, 0]
+            w = surface_planes[:, 1]
+            displacements = reference[surfaces] - X_slid[surfaces]
+            dv = np.sum(displacements * v, axis=1, keepdims=True)
+            dw = np.sum(displacements * w, axis=1, keepdims=True)
+            X_slid[surfaces] += dv * v + dw * w
 
         return X_slid
 
-    def _slide_bending_energy(self, X, reference, curves):
+    def _slide_bending_energy(self, X, Lk_inv, curves, surfaces, surface_planes):
         """Slide semilandmarks to minimize TPS bending energy.
 
         Uses the closed-form weighted least squares solution from
-        Bookstein (1997), Eq. 8:
+        Bookstein (1997) / Gunz et al. (2005), Eq. 4:
 
-        $$ T = -(U^T L_k^{-1,block} U)^{-1} U^T L_k^{-1,block} Y^0 $$
+        .. math:: T = -(U^T B_e U)^{-1} U^T B_e Y^0
 
-        where $L_k^{-1}$ is the bending energy matrix (upper-left k x k block
-        of $L^{-1}$), U encodes the tangent sliding directions, and $Y^0$ are
-        the initial positions.
+        where :math:`B_e` is the block-diagonal bending-energy matrix (three
+        copies of the ``k x k`` matrix ``Lk_inv`` built from the consensus),
+        ``U`` encodes the sliding directions (one column per curve slider,
+        two per surface semilandmark), and :math:`Y^0` are the current
+        positions.  Curve and surface semilandmarks are solved together in a
+        single system.
 
         Parameters
         ----------
         X : ndarray, shape (n_landmarks, n_dim)
             Single configuration to slide.
-        reference : ndarray, shape (n_landmarks, n_dim)
-            Reference configuration (usually mean shape).
-        curves : ndarray, shape (n_sliders, 3)
-            Topology matrix [before, slider, after].
+        Lk_inv : ndarray, shape (n_landmarks, n_landmarks)
+            Bending-energy matrix from the consensus.
+        curves : ndarray or None, shape (n_sliders, 3)
+            Curve topology matrix ``[before, slider, after]``.
+        surfaces : ndarray or None, shape (n_surface,)
+            Surface semilandmark indices.
+        surface_planes : ndarray or None, shape (n_surface, 2, n_dim)
+            Tangent-plane bases ``(v, w)`` per surface semilandmark.
 
         Returns
         -------
         X_slid : ndarray, shape (n_landmarks, n_dim)
-            Configuration with sliders moved along tangents.
+            Configuration with sliders moved to minimize bending energy.
         """
-        X_slid = X.copy()
-        slider_idx = curves[:, 1]
         k = len(X)
         n_dim = X.shape[1]
-        n_sliders = len(slider_idx)
 
-        # Compute bending energy matrix from reference
-        Lk_inv = tps_bending_energy_matrix(reference)
-        Lk_inv_block = sp.linalg.block_diag(*[Lk_inv] * n_dim)
+        Be = sp.linalg.block_diag(*[Lk_inv] * n_dim)
+        U = self._build_constraint_matrix(X, curves, surfaces, surface_planes)
 
-        # Compute tangent directions
-        tangents = self._compute_tangents(X_slid, curves)
-
-        # Build constraint matrix U (k * n_dim, n_sliders)
-        U = np.zeros((k * n_dim, n_sliders))
-        for j, (s_idx, tangent) in enumerate(zip(slider_idx, tangents)):
-            for d in range(n_dim):
-                U[d * k + s_idx, j] = tangent[d]
-
-        # Solve Eq. 8
-        UtL = U.T @ Lk_inv_block
-        A_mat = UtL @ U
-        Y0 = X_slid.T.ravel()  # shape (k * n_dim,)
-        b_vec = UtL @ Y0
+        UtBe = U.T @ Be
+        A_mat = UtBe @ U
+        Y0 = X.T.ravel()  # shape (k * n_dim,), stacked [all x, all y, all z]
+        b_vec = UtBe @ Y0
         T, _, rank, _ = np.linalg.lstsq(A_mat, -b_vec, rcond=None)
         if rank < A_mat.shape[1]:
             warnings.warn(
@@ -564,11 +907,8 @@ class GeneralizedProcrustesAnalysis(
                 stacklevel=2,
             )
 
-        # Update positions Y = Y^0 + U T
         Y = Y0 + U @ T
-        X_slid = Y.reshape(n_dim, k).T
-
-        return X_slid
+        return Y.reshape(n_dim, k).T
 
     def _reproject_onto_curves(self, X_slid, X_curve_geom, curves):
         """Re-project slid semilandmarks back onto the original curve geometry.
