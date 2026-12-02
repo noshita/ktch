@@ -2,7 +2,8 @@
 
 # Harmonic-based Morphometrics
 
-Harmonic-based morphometrics describes shape using mathematical functions that decompose outlines or surfaces into frequency components. Unlike landmark methods, harmonic approaches do not require explicit point-to-point correspondence between specimens, though specimens should represent homologous structures.
+Harmonic-based morphometrics describes shape using mathematical functions that decompose outlines or surfaces into frequency components.
+Unlike landmark methods, harmonic approaches do not require explicit point-to-point correspondence between specimens, though specimens should represent homologous structures.
 
 ## Elliptic Fourier Analysis (EFA)
 
@@ -31,7 +32,8 @@ The first harmonic ($n=1$) captures the overall elliptical shape, while higher h
 
 ### Normalization
 
-Raw EFA coefficients contain information about size, rotation, and starting point. For shape analysis, coefficients are typically normalized to remove these effects:
+Raw EFA coefficients contain information about size, rotation, and starting point.
+For shape analysis, coefficients are typically normalized to remove these effects:
 
 - Size normalization: Scale so the first harmonic has unit semi-major axis
 - Rotation normalization: Rotate so the first harmonic is aligned with a reference axis
@@ -65,11 +67,13 @@ The number of harmonics determines the level of detail captured:
 
 ### Cumulative Fourier Power
 
-The cumulative Fourier power indicates how much shape variance is captured by the first $n$ harmonics. When the cumulative power exceeds 0.99, the harmonics capture 99% of the shape information.
+The cumulative Fourier power indicates how much shape variance is captured by the first $n$ harmonics.
+When the cumulative power exceeds 0.99, the harmonics capture 99% of the shape information.
 
 ### EFA for 3D Curves
 
-ktch extends EFA to 3D closed curves by adding a third coordinate function $z(t)$. This yields six coefficients per harmonic instead of four.
+ktch extends EFA to 3D closed curves by adding a third coordinate function $z(t)$.
+This yields six coefficients per harmonic instead of four.
 
 ```python
 # 3D outline analysis
@@ -81,15 +85,20 @@ coefficients_3d = efa_3d.fit_transform(outlines_3d)
 
 ### General Codomain Dimension
 
-The same expansion applies to data of any codomain dimension $D$ with `norm=False`. Here `t` plays the role of the parameterization, analogous to `r_theta` in DHA and `theta_phi` in SPHARM. For $D \in \{2, 3\}$ (spatial shape coordinates) `t` defaults to automatic arc-length parameterization. For $D=1$ or $D>3$ the codomain holds non-shape data, `t` is required and should be derived from the corresponding shape, onto which the data is then mapped.
+The same expansion applies to data of any codomain dimension $D$ with `norm=False`.
+Here `t` plays the role of the parameterization, analogous to `r_theta` in DHA and `theta_phi` in SPHARM.
+For $D \in \{2, 3\}$ (spatial shape coordinates) `t` defaults to automatic arc-length parameterization.
+For $D=1$ or $D>3$ the codomain holds non-shape data, `t` is required and should be derived from the corresponding shape, onto which the data is then mapped.
 
 ## Spherical Harmonic Analysis
 
-For 3D closed surfaces, spherical harmonics provide an analogous decomposition. A closed surface can be represented using spherical harmonic basis functions $Y_l^m$, where $l$ is the degree (analogous to harmonic number) and $m$ is the order.
+For 3D closed surfaces, spherical harmonics provide an analogous decomposition.
+A closed surface can be represented using spherical harmonic basis functions $Y_l^m$, where $l$ is the degree (analogous to harmonic number) and $m$ is the order.
 
 ### Usage in ktch
 
-ktch provides `SphericalHarmonicAnalysis` for working with spherical harmonic coefficients. Note that coefficient estimation requires pre-estimated surface parameterization; direct estimation from surface coordinates alone is not currently supported.
+ktch provides `SphericalHarmonicAnalysis` for working with spherical harmonic coefficients.
+Note that coefficient estimation requires pre-estimated surface parameterization; direct estimation from surface coordinates alone is not currently supported.
 
 ```python
 from ktch.harmonic import SphericalHarmonicAnalysis
@@ -102,7 +111,9 @@ The codomain dimension is set by `n_dim` (default 3): use `n_dim=1` for a scalar
 
 ### Registration
 
-SPHARM coefficients include position, orientation, and size, which will be removed for shape comparison. `SphericalHarmonicAnalysis` removes them through its `registration` parameter (e.g., `"first_order"` uses the degree-1 ellipsoid to canonicalize orientation, the parameter sphere, and scale). The same registration is available as a standalone transformer, `SphericalHarmonicRegistration`, for coefficients computed elsewhere (for example, SPHARM-PDM `.coef` files read with `read_spharmpdm_coef`):
+SPHARM coefficients include position, orientation, and size, which will be removed for shape comparison.
+`SphericalHarmonicAnalysis` removes them through its `registration` parameter (e.g., `"first_order"` uses the degree-1 ellipsoid to canonicalize orientation, the parameter sphere, and scale).
+The same registration is available as a standalone transformer, `SphericalHarmonicRegistration`, for coefficients computed elsewhere (for example, SPHARM-PDM `.coef` files read with `read_spharmpdm_coef`):
 
 ```python
 from ktch.harmonic import SphericalHarmonicRegistration
@@ -115,7 +126,12 @@ It maps coefficients to coefficients and composes in a scikit-learn `Pipeline` b
 
 #### What degree 1 leaves undetermined
 
-The degree-1 ellipsoid fixes the principal axes only as lines: a half turn about any of its axes maps it onto itself. What remains is a sign on each axis of the parameter sphere, eight patterns that describe the same surface with different correspondences between parameter values and surface points. `first_order` chooses among the four that keep the handedness with `sign_method`: by default (`"parameter"`) the one that turns the parameter sphere least, and with `"shape"` the one that makes the surface's skewness positive, which depends on neither the parameterization nor the pose. SPHARM-PDM has no intrinsic rule: the signs come from its eigensolver, a right-handedness constraint, and optionally a template or an explicit flip index. On SPHARM-PDM's output the default keeps the pattern SPHARM-PDM settled on, up to the half turn about z described below; per-degree amplitude spectra agree under any pattern. SPHARM-PDM's flip indices are the eight patterns (x is the longest axis in both programs):
+The degree-1 ellipsoid fixes the principal axes only as lines: a half turn about any of its axes maps it onto itself.
+What remains is a sign on each axis of the parameter sphere, eight patterns that describe the same surface with different correspondences between parameter values and surface points.
+`first_order` chooses among the four that keep the handedness with `sign_method`: by default (`"parameter"`) the one that turns the parameter sphere least, and with `"shape"` the one that makes the surface's skewness positive, which depends on neither the parameterization nor the pose.
+SPHARM-PDM has no intrinsic rule: the signs come from its eigensolver, a right-handedness constraint, and optionally a template or an explicit flip index.
+On SPHARM-PDM's output the default keeps the pattern SPHARM-PDM settled on, up to the half turn about z described below; per-degree amplitude spectra agree under any pattern.
+SPHARM-PDM's flip indices are the eight patterns (x is the longest axis in both programs):
 
 | flip index | signs on (x, y, z) | proper rotation |
 |---|---|---|
@@ -128,13 +144,25 @@ The degree-1 ellipsoid fixes the principal axes only as lines: a half turn about
 | 6 | (-, -, -) | no |
 | 7 | (-, +, +) | no |
 
-An odd number of minus signs reverses the handedness of the parameter sphere. That is a reparameterization, not a mirror image of the shape, and unrelated to the `reflect` parameter.
+An odd number of minus signs reverses the handedness of the parameter sphere.
+That is a reparameterization, not a mirror image of the shape, and unrelated to the `reflect` parameter.
 
-To keep a frame the input already carries, register with `align_parameter=False`: the coordinates are rotated onto the parameter axes and the parameter sphere is left as it is. This presupposes an upstream parameter alignment, which `canonical_form_report` checks on the output (`"canonical"` when the input was aligned, `"coupled"` when it was not). SPHARM-PDM's frame differs from ktch's by a half turn about z for every specimen, a sign convention of its basis functions; a rotation shared by all specimens leaves a shape analysis unchanged. See {doc}`../how-to/data/load_spharm`.
+To keep a frame the input already carries, register with `align_parameter=False`: the coordinates are rotated onto the parameter axes and the parameter sphere is left as it is.
+This presupposes an upstream parameter alignment, which `canonical_form_report` checks on the output (`"canonical"` when the input was aligned, `"coupled"` when it was not).
+SPHARM-PDM's frame differs from ktch's by a half turn about z for every specimen, a sign convention of its basis functions; a rotation shared by all specimens leaves a shape analysis unchanged.
+See {doc}`../how-to/data/load_spharm`.
 
 #### Correcting a specimen after registration
 
-A specimen that registration placed on the wrong sign pattern looks rotated by a half turn about a principal axis, which is indistinguishable by eye from a specimen that is merely posed differently. The two need different corrections. A representative mismatch is a coupled discrepancy, in the coordinates and on the parameter sphere together; rotating the coordinates alone aligns the pose and leaves the correspondence broken, which no rendering shows and every coefficient-space comparison detects. `rotate_spharm_coeffs` therefore takes the domain explicitly. Use `domain="coupled"` to correct one specimen. Use `domain="codomain"` or `domain="parameter"` for a convention applied to every specimen alike, such as a display up-axis or a pole placed at an anatomical landmark; applied uniformly, each leaves coefficient-space distances unchanged. Per specimen, a single domain is sound only when the other half is supplied elsewhere: a field defined on the same parameter sphere receives the geometry's correction with `domain="parameter"`, and a codomain-only rotation of one specimen is safe only when its parameterization already carries the correspondence. Do not register again after a correction; registration recomputes the frame and discards it. `rotate_spharm_coeffs` warns when per-specimen rotations in one domain would send specimens that share the `first_order` frame to different frames.
+A specimen that registration placed on the wrong sign pattern looks rotated by a half turn about a principal axis, which is indistinguishable by eye from a specimen that is merely posed differently.
+The two need different corrections.
+A representative mismatch is a coupled discrepancy, in the coordinates and on the parameter sphere together; rotating the coordinates alone aligns the pose and leaves the correspondence broken, which no rendering shows and every coefficient-space comparison detects.
+`rotate_spharm_coeffs` therefore takes the domain explicitly.
+Use `domain="coupled"` to correct one specimen.
+Use `domain="codomain"` or `domain="parameter"` for a convention applied to every specimen alike, such as a display up-axis or a pole placed at an anatomical landmark; applied uniformly, each leaves coefficient-space distances unchanged.
+Per specimen, a single domain is sound only when the other half is supplied elsewhere: a field defined on the same parameter sphere receives the geometry's correction with `domain="parameter"`, and a codomain-only rotation of one specimen is safe only when its parameterization already carries the correspondence.
+Do not register again after a correction; registration recomputes the frame and discards it.
+`rotate_spharm_coeffs` warns when per-specimen rotations in one domain would send specimens that share the `first_order` frame to different frames.
 
 ### Applications
 
@@ -146,7 +174,9 @@ Spherical harmonic analysis is used for:
 
 ## Disk Harmonic Analysis
 
-For surfaces or scalar fields parameterized on a unit disk, disk harmonics provide a decomposition using Fourier–Bessel basis functions. `DiskHarmonicAnalysis` expands an $\mathbb{R}^D$-valued function on the disk, with `n_dim` setting the codomain dimension (`n_dim=1` for a scalar field, `2`/`3` for planar/surface mappings). It requires a pre-estimated disk parameterization $(r, \theta)$.
+For surfaces or scalar fields parameterized on a unit disk, disk harmonics provide a decomposition using Fourier–Bessel basis functions.
+`DiskHarmonicAnalysis` expands an $\mathbb{R}^D$-valued function on the disk, with `n_dim` setting the codomain dimension (`n_dim=1` for a scalar field, `2`/`3` for planar/surface mappings).
+It requires a pre-estimated disk parameterization $(r, \theta)$.
 
 ```python
 from ktch.harmonic import DiskHarmonicAnalysis

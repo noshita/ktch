@@ -49,6 +49,7 @@ Each directory corresponds to one quadrant:
 - Python code blocks are formatted by ruff at commit, following the code
   style section of the repository's `CONTRIBUTING.md`. Executable
   `{code-cell}` blocks are not formatted.
+- Write Markdown documents one sentence per line.
 
 ## Content guidelines
 
