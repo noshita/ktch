@@ -279,6 +279,60 @@ class TestRotateSpharmCoeffs:
         assert np.linalg.det(R) < 0
         assert rotate_spharm_coeffs(X, R, domain="parameter").shape == X.shape
 
+    # -- per-sample rotation warning ----------------------------------------
+    # Specimens registered by first_order share one frame. Per-sample
+    # rotations in one domain move them to different frames; "coupled" is the
+    # route for a per-specimen correction, one rotation for a convention.
+
+    _FLIPS = np.stack([np.eye(3), np.diag([1.0, -1.0, -1.0]), np.eye(3)])
+
+    @pytest.mark.parametrize("domain", ["parameter", "codomain"])
+    def test_per_sample_single_domain_on_registered_warns(self, domain):
+        X = self._coeffs(n_samples=3, seed=21)
+        with pytest.warns(UserWarning, match="domain='coupled'") as record:
+            rotate_spharm_coeffs(X, self._FLIPS, domain=domain)
+        assert len(record) == 1
+        # stacklevel points at the caller, not at ktch.
+        assert record[0].filename == __file__
+
+    def test_per_sample_coupled_does_not_warn(self):
+        X = self._coeffs(n_samples=3, seed=21)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            rotate_spharm_coeffs(X, self._FLIPS, domain="coupled")
+
+    @pytest.mark.parametrize("domain", ["parameter", "codomain"])
+    def test_same_rotation_for_every_sample_does_not_warn(self, domain):
+        X = self._coeffs(n_samples=3, seed=21)
+        R = self._rotation([0.2, -0.6, 0.3])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            rotate_spharm_coeffs(X, R, domain=domain)
+            rotate_spharm_coeffs(X, np.repeat(R[None], 3, axis=0), domain=domain)
+
+    @pytest.mark.parametrize("domain", ["parameter", "codomain"])
+    def test_per_sample_on_unregistered_does_not_warn(self, domain):
+        X = self._coeffs(n_samples=3, seed=21, registered=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            rotate_spharm_coeffs(X, self._FLIPS, domain=domain)
+
+    def test_one_specimen_in_the_frame_does_not_warn(self):
+        X = self._coeffs(n_samples=3, seed=21)
+        R = self._rotation([0.4, 0.1, -0.2])
+        X[1] = rotate_spharm_coeffs(X[1], R, domain="codomain")
+        X[2] = rotate_spharm_coeffs(X[2], R, domain="codomain")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            rotate_spharm_coeffs(X, self._FLIPS, domain="codomain")
+
+    def test_per_sample_field_does_not_warn(self):
+        # An n_dim != 3 field has no degree-1 frame to read.
+        F = self._coeffs(n_samples=3, seed=21, n_dim=1, registered=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            rotate_spharm_coeffs(F, self._FLIPS, domain="parameter", n_dim=1)
+
     # -- validation -------------------------------------------------------
 
     def test_unknown_domain_raises(self):

@@ -59,6 +59,11 @@ _ROTATION_DOMAINS = ("parameter", "codomain", "coupled")
 # Tolerance for accepting a supplied matrix as orthogonal.
 _ORTHOGONAL_TOL = 1e-8
 
+# Tolerance for reading a specimen as sitting in the first_order frame (the
+# polar factor of its degree-1 block is the identity), and two per-sample
+# rotations as equal, when rotate_spharm_coeffs checks per-sample rotations.
+_CANONICAL_FRAME_TOL = 1e-10
+
 # Highest degree for which the closed-form Wigner small-d is float64-safe.
 # The factorial series overflows at l = 50 (verified), producing NaN; guard
 # against silent corruption above this.
@@ -982,6 +987,16 @@ def rotate_spharm_coeffs(coeffs, rotation, *, domain, n_dim=3):
         ``n_dim``, a rotation of the wrong shape or count, a non-orthogonal
         rotation, or ``domain="coupled"`` with ``n_dim != 3``.
 
+    Warns
+    -----
+    UserWarning
+        When per-sample rotations with ``domain="codomain"`` or
+        ``domain="parameter"`` (``n_dim=3``) would send two or more specimens
+        that share the ``first_order`` frame (the polar factor of the
+        degree-1 block is the identity) to different frames. Their
+        correspondence is then inconsistent across the sample. A single
+        rotation, or the same rotation for every specimen, never warns.
+
     See Also
     --------
     rotate_parameter_sphere : the same parameter-domain rotation on the
@@ -1025,6 +1040,19 @@ def rotate_spharm_coeffs(coeffs, rotation, *, domain, n_dim=3):
     if rot.ndim == 2:
         out = _rotate_shared(x_mat, rot, domain, n_dim, n_coeffs)
     else:
+        if domain != "coupled" and n_dim == 3:
+            n_split = _n_canonical_split(x_mat, rot, n_coeffs)
+            if n_split:
+                warnings.warn(
+                    f"Per-sample rotations with domain={domain!r} send {n_split} "
+                    "specimens that share the first_order frame to different "
+                    "frames, so their correspondence is no longer consistent "
+                    "across the sample. To move a specimen to another "
+                    "first_order representative, use domain='coupled'; for a "
+                    "convention applied to every specimen, pass one rotation.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         out = np.stack(
             [
                 _rotate_one(row.reshape(n_dim, n_coeffs), r, domain).ravel()
@@ -1032,6 +1060,32 @@ def rotate_spharm_coeffs(coeffs, rotation, *, domain, n_dim=3):
             ]
         )
     return out[0] if single else out
+
+
+def _n_canonical_split(x_mat, rot, n_coeffs):
+    """Count the specimens in the first_order frame that ``rot`` would split.
+
+    A specimen is in the frame when the polar factor of its degree-1 block
+    (columns x, y, z) is the identity and the block has full rank: canonical,
+    or one coupled rotation away from it. Returns their number when there are
+    two or more and their rotations are not all the same, and 0 otherwise.
+    """
+    if n_coeffs < 4:
+        return 0
+    n_samples = x_mat.shape[0]
+    mats = x_mat.reshape(n_samples, 3, n_coeffs)
+    m1_xyz = mats[:, :, [1, 2, 3]][:, :, [2, 0, 1]]  # columns x, y, z
+    u_mat, sig, wt = np.linalg.svd(m1_xyz)
+    full_rank = sig[:, -1] > _CANONICAL_FRAME_TOL * sig[:, 0]
+    polar = u_mat @ wt
+    at_frame = full_rank & (
+        np.linalg.norm(polar - np.eye(3), axis=(1, 2)) <= _CANONICAL_FRAME_TOL
+    )
+    idx = np.flatnonzero(at_frame)
+    if idx.size < 2:
+        return 0
+    spread = np.linalg.norm(rot[idx] - rot[idx[0]], axis=(1, 2))
+    return int(idx.size) if spread.max() > _CANONICAL_FRAME_TOL else 0
 
 
 def _check_rotation(rotation, n_samples, k):
