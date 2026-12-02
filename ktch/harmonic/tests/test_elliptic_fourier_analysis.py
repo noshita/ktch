@@ -3428,7 +3428,9 @@ class TestEllipticFourierRegistration:
         assert out.shape == (1, 2 * n_dim * (4 + 1))
 
     def test_moment_rotation_scale_translation_invariance_2d(self):
-        coords = _make_ellipse(t_num=300)
+        # An asymmetric outline: an ellipse's statistics of the shape are all
+        # zero, and the sign rule would fall back to the pose.
+        coords = _load_wings_as_list(n_specimens=1)[0]
         efa = EllipticFourierAnalysis(n_harmonics=8, n_dim=2, registration="moment")
         c1 = efa.fit_transform([coords])
 
@@ -3439,7 +3441,7 @@ class TestEllipticFourierRegistration:
         assert_array_almost_equal(c1, c2, decimal=6)
 
     def test_moment_scale_false_keeps_size(self):
-        coords = _make_ellipse(t_num=200)
+        coords = _load_wings_as_list(n_specimens=1)[0]
         shape = EllipticFourierAnalysis(
             n_harmonics=6, n_dim=2, registration="moment", scale=True
         ).fit_transform([coords])

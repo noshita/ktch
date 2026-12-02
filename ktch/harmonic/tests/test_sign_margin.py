@@ -592,13 +592,15 @@ class TestRecord:
         )
         assert efa._transform_single_record(X)[1].sign.stage == "codomain"
         auto = EllipticFourierAnalysis(n_harmonics=6, registration="moment")
-        assert auto._transform_single_record(X)[1].sign is None
+        assert auto._transform_single_record(X)[1].sign.stage == "skewness"
         coeffs = _spharm_coefficients(1)
-        for sign_method, stage in (("parameter", "parameter"), ("shape", "skewness")):
+        for sign_method, stage in (
+            ("auto", "parameter"),
+            ("parameter", "parameter"),
+            ("shape", "skewness"),
+        ):
             reg = SphericalHarmonicRegistration(sign_method=sign_method).fit(coeffs)
             assert reg._register_single(coeffs[0])[1].sign.stage == stage
-        reg = SphericalHarmonicRegistration().fit(coeffs)  # "auto": the third moment
-        assert reg._register_single(coeffs[0])[1].sign is None
 
     def test_dha_records(self):
         X, kw = _disk_surfaces(1)

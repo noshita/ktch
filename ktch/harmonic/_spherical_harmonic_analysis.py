@@ -47,6 +47,7 @@ from ._registration import (
     negligible_size,
     node_chunks,
     proper_sign_patterns,
+    resolve_sign_method,
     shape_choice,
     sign_route,
     validate_flip,
@@ -58,8 +59,6 @@ from ._registration import (
 # Tolerance for detecting pole singularity in xyz2spherical.
 _POLE_TOL = 1e-12
 
-# Tolerance below which a principal-axis skewness is treated as zero.
-_SKEW_TOL = 1e-9
 
 # Domains a rotation can act on; see rotate_spharm_coeffs.
 _ROTATION_DOMAINS = ("parameter", "codomain", "coupled")
@@ -136,33 +135,30 @@ class SphericalHarmonicAnalysis(
         smooth surface of the fitted degrees; an axis whose ``|gamma|``
         is at most 1e-9 decides nothing, cross moments of order 2 to 4 decide what
         the skewness leaves open, then ``"codomain"``. It depends on neither
-        the parameterization nor the pose. ``"auto"``: the third moment of the
-        surface along each axis for ``"first_order"`` (see Notes of
-        :class:`SphericalHarmonicRegistration`); the skewness of the
-        coefficient projections for ``"moment"``. A left-handed degree-1 block
-        (negative determinant), whose parameter sphere ``"first_order"``
-        reflects, has no candidate near the identity: ``"parameter"`` then
-        takes the one nearest the reflection of the parameter sphere through
-        its equator (z -> -z), the same for every such specimen. Candidates
-        still tied after the rule take the registered axes as seen in the
-        input's frame: each axis, longest first (for ``"moment"``, in
-        descending variance), with its largest-magnitude component positive,
-        as far as a proper rotation allows. With ``"moment"``, ``"shape"``
-        reads the surface along the principal axes, and ``"parameter"`` takes
-        the signs whose codomain rotation is nearest the one
-        ``align_parameter=False`` applies (the rotation nearest the degree-1
-        block). The output is then as near as ``"moment"`` allows to the
-        frame the input's parameterization carries. A left-handed degree-1
-        block, or ``n_dim=2``, raises ``ValueError``. With
+        the parameterization nor the pose. ``"auto"``: ``"parameter"`` for
+        ``"first_order"``, ``"shape"`` for ``"moment"``. A left-handed
+        degree-1 block (negative determinant), whose parameter sphere
+        ``"first_order"`` reflects, has no candidate near the identity:
+        ``"parameter"`` then takes the one nearest the reflection of the
+        parameter sphere through its equator (z -> -z), the same for every
+        such specimen. Candidates still tied after the rule take the
+        registered axes as seen in the input's frame: each axis, longest first
+        (for ``"moment"``, in descending variance), with its largest-magnitude
+        component positive, as far as a proper rotation allows. With
+        ``"moment"``, ``"shape"`` reads the surface along the principal axes,
+        and ``"parameter"`` takes the signs whose codomain rotation is nearest
+        the one ``align_parameter=False`` applies (the rotation nearest the
+        degree-1 block). The output is then as near as ``"moment"`` allows
+        to the frame the input's parameterization carries. A left-handed
+        degree-1 block, or ``n_dim=2``, raises ``ValueError``. With
         ``align_parameter=False`` nothing is chosen, and values other than
-        ``"auto"`` raise ``ValueError``.
-        ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts and takes the change of its statistics from the grid of 8
-        times as their numerical floor. A surface whose statistics are within
-        3 floors of changing the choice is decided again on a grid twice as
-        fine. ``transform`` warns once per call, with counts, for the samples
-        the rule left tied to a later rule, and for those still
-        within 3 floors (not for ``"auto"``).
+        ``"auto"`` raise ``ValueError``. ``"shape"`` integrates on a grid of
+        16 times the smallest node counts and takes the change of its
+        statistics from the grid of 8 times as their numerical floor. A
+        surface whose statistics are within 3 floors of changing the choice is
+        decided again on a grid twice as fine. ``transform`` warns once per
+        call, with counts, for the samples the rule left tied to a later rule,
+        and for those still within 3 floors.
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -490,11 +486,9 @@ class SphericalHarmonicAnalysis(
             delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
             for i in range(len(X_))
         )
-        # Only a route records a choice. The SPHARM route never runs under
-        # "auto" (its third moment), and the rule's name is passed as given.
         warn_sign_choices(
             [record for _, record in results],
-            sign_method=self.sign_method,
+            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
         )
 
         return np.stack([coef for coef, _ in results])
@@ -667,33 +661,30 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         smooth surface of the coefficients; an axis whose ``|gamma|``
         is at most 1e-9 decides nothing, cross moments of order 2 to 4 decide what
         the skewness leaves open, then ``"codomain"``. It depends on neither
-        the parameterization nor the pose. ``"auto"``: the third moment of the
-        surface along each axis for ``"first_order"`` (see Notes of
-        :class:`SphericalHarmonicRegistration`); the skewness of the
-        coefficient projections for ``"moment"``. A left-handed degree-1 block
-        (negative determinant), whose parameter sphere ``"first_order"``
-        reflects, has no candidate near the identity: ``"parameter"`` then
-        takes the one nearest the reflection of the parameter sphere through
-        its equator (z -> -z), the same for every such specimen. Candidates
-        still tied after the rule take the registered axes as seen in the
-        input's frame: each axis, longest first (for ``"moment"``, in
-        descending variance), with its largest-magnitude component positive,
-        as far as a proper rotation allows. With ``"moment"``, ``"shape"``
-        reads the surface along the principal axes, and ``"parameter"`` takes
-        the signs whose codomain rotation is nearest the one
-        ``align_parameter=False`` applies (the rotation nearest the degree-1
-        block). The output is then as near as ``"moment"`` allows to the
-        frame the input's parameterization carries. A left-handed degree-1
-        block, or ``n_dim=2``, raises ``ValueError``. With
+        the parameterization nor the pose. ``"auto"``: ``"parameter"`` for
+        ``"first_order"``, ``"shape"`` for ``"moment"``. A left-handed
+        degree-1 block (negative determinant), whose parameter sphere
+        ``"first_order"`` reflects, has no candidate near the identity:
+        ``"parameter"`` then takes the one nearest the reflection of the
+        parameter sphere through its equator (z -> -z), the same for every
+        such specimen. Candidates still tied after the rule take the
+        registered axes as seen in the input's frame: each axis, longest first
+        (for ``"moment"``, in descending variance), with its largest-magnitude
+        component positive, as far as a proper rotation allows. With
+        ``"moment"``, ``"shape"`` reads the surface along the principal axes,
+        and ``"parameter"`` takes the signs whose codomain rotation is nearest
+        the one ``align_parameter=False`` applies (the rotation nearest the
+        degree-1 block). The output is then as near as ``"moment"`` allows
+        to the frame the input's parameterization carries. A left-handed
+        degree-1 block, or ``n_dim=2``, raises ``ValueError``. With
         ``align_parameter=False`` nothing is chosen, and values other than
-        ``"auto"`` raise ``ValueError``.
-        ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts and takes the change of its statistics from the grid of 8
-        times as their numerical floor. A surface whose statistics are within
-        3 floors of changing the choice is decided again on a grid twice as
-        fine. ``transform`` warns once per call, with counts, for the samples
-        the rule left tied to a later rule, and for those still
-        within 3 floors (not for ``"auto"``).
+        ``"auto"`` raise ``ValueError``. ``"shape"`` integrates on a grid of
+        16 times the smallest node counts and takes the change of its
+        statistics from the grid of 8 times as their numerical floor. A
+        surface whose statistics are within 3 floors of changing the choice is
+        decided again on a grid twice as fine. ``transform`` warns once per
+        call, with counts, for the samples the rule left tied to a later rule,
+        and for those still within 3 floors.
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -736,9 +727,10 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     to the codomain, rotates the parameter sphere by ``V`` via Wigner-D, drops
     the l=0 mode (translation), and divides by a length derived from the
     ellipsoid: the semi-major axis, or the cube root of the ellipsoid volume.
-    The ellipsoid's Klein-four sign ambiguity is broken by a rotation- and
-    reparameterization-invariant third moment, which is ill-conditioned for
-    near-symmetric shapes.
+    The ellipsoid fixes its axes only up to the four proper sign patterns,
+    among which ``sign_method`` chooses. By default (``"parameter"``) it takes
+    the one that turns the parameter sphere least. A parameter sphere
+    already aligned to the ellipsoid, as SPHARM-PDM's is, is therefore kept.
 
     With ``align_parameter=False`` the codomain is rotated by ``Rᵀ``, the
     transpose of the rotation nearest to the unnormalized degree-1 block
@@ -861,6 +853,7 @@ def _first_order_register_coef(
     record : SampleRecord
         What the registration read from the sample.
     """
+    sign_method = resolve_sign_method("first_order", sign_method)
     coef_flat = np.asarray(coef_flat, dtype=float)
     n_coeffs = coef_flat.size // n_dim
     l_max = int(round(n_coeffs**0.5)) - 1
@@ -878,32 +871,7 @@ def _first_order_register_coef(
         )
 
     choice = None
-    if align_parameter and sign_method == "auto":
-        w_mat = wt.T
-
-        # Break the ellipsoid's Klein-four sign ambiguity (degree 1 fixes axes
-        # only up to 180-deg flips) with the higher-order third moment. Flip
-        # the coupled (U, V) columns.
-        signs = _axis_third_moment_signs(mat, u_mat, l_max)
-        for i in range(3):
-            if signs[i] < 0:
-                u_mat[:, i] = -u_mat[:, i]
-                w_mat[:, i] = -w_mat[:, i]
-        # A proper codomain rotation.
-        if np.linalg.det(u_mat) < 0:
-            u_mat[:, -1] = -u_mat[:, -1]
-            w_mat[:, -1] = -w_mat[:, -1]
-
-        # The explicit element: the same signs on both domains.
-        if flip is not None:
-            u_mat = u_mat * flip
-            w_mat = w_mat * flip
-
-        # Parameter SO(3) alignment in the coefficient domain: rotate the
-        # sphere by R = w_mat^T via Wigner-D (per axis).
-        rotated = rotate_parameter_sphere(mat.T, w_mat.T)  # (n_coeffs, 3)
-        rot = u_mat.T
-    elif align_parameter:
+    if align_parameter:
         # Degree 1 fixes the axes only up to their signs, which the SVD
         # returns as its implementation happens to. Stage 3 sets them: each
         # codomain axis with its largest-magnitude component positive, the
@@ -1113,24 +1081,6 @@ def _axis_prefixes(n_dim: int) -> list[str]:
 
 
 @lru_cache(maxsize=None)
-def _third_moment_grid_basis(l_max, n_theta, n_phi):
-    """Cached real-SH design matrix and ``sin(theta)`` weights on the moment grid.
-
-    The grid, basis, and weights depend only on ``(l_max, n_theta, n_phi)``,
-    never on a specimen, so :func:`_axis_third_moment_signs` shares one build
-    across all samples. Returned arrays are read-only to protect the shared cache.
-    """
-    theta_g = np.linspace(0.0, np.pi, n_theta)
-    phi_g = np.linspace(0.0, 2.0 * np.pi, n_phi, endpoint=False)
-    tg, pg = np.meshgrid(theta_g, phi_g, indexing="ij")
-    basis = _real_sph_harm_basis_matrix(l_max, tg.ravel(), pg.ravel())
-    weights = np.sin(tg).ravel()
-    basis.flags.writeable = False
-    weights.flags.writeable = False
-    return basis, weights
-
-
-@lru_cache(maxsize=None)
 def _spharm_shape_tables(l_max, n_theta, n_phi):
     """Separable tables of the real basis on the nodes of ``sign_method="shape"``.
 
@@ -1236,52 +1186,6 @@ def _spharm_shape_chunks(mat, refine):
         else:
             density = np.linalg.norm(np.cross(x_theta, x_phi), axis=1)
         yield points, weights[rows.start * n_phi : rows.stop * n_phi] * density
-
-
-def _axis_third_moment_signs(mat, axes, l_max, n_theta=30, n_phi=60):
-    """Canonical sign (+1 keep / -1 flip) for each codomain axis.
-
-    Breaks the first-order ellipsoid's Klein-four sign ambiguity via the third
-    moment of the reconstructed surface along each axis (``(p · axis)**3``
-    integrated on a sphere grid with the ``sin(theta)`` weight; invariant to
-    codomain rotation and reparameterization). The sign making the moment
-    positive canonicalizes the axis; below ``_SKEW_TOL`` it falls back to the
-    axis's largest component. Ill-conditioned for near-symmetric shapes.
-
-    Parameters
-    ----------
-    mat : ndarray of shape (n_dim, (l_max+1)**2)
-        Flat SPHARM coefficients reshaped per axis.
-    axes : ndarray of shape (n_dim, k)
-        Codomain axes (columns) to canonicalize.
-    l_max : int
-        Maximum degree.
-
-    Returns
-    -------
-    ndarray of shape (k,)
-        Per-axis sign in {+1, -1}; ``-1`` means flip the axis to canonicalize.
-    """
-    # Center the shape (drop the l=0 constant mode) so the moment is
-    # translation-invariant.
-    mat_centered = np.asarray(mat, dtype=float).copy()
-    mat_centered[:, 0] = 0.0
-
-    basis, weights = _third_moment_grid_basis(l_max, n_theta, n_phi)
-    p = basis @ mat_centered.T  # (n_grid, n_dim)
-    proj = p @ axes  # (n_grid, k)
-    m3 = np.sum(weights[:, None] * proj**3, axis=0)
-
-    axes = np.asarray(axes, dtype=float)
-    signs = np.ones(axes.shape[1])
-    for i in range(axes.shape[1]):
-        if abs(m3[i]) > _SKEW_TOL:
-            signs[i] = 1.0 if m3[i] > 0 else -1.0
-        else:
-            col = axes[:, i]
-            k = int(np.argmax(np.abs(col)))
-            signs[i] = 1.0 if col[k] >= 0 else -1.0
-    return signs
 
 
 def _wigner_d_small(l: int, beta: float) -> npt.NDArray[np.float64]:

@@ -17,11 +17,9 @@ from ktch.harmonic import (
 )
 from ktch.harmonic._spherical_harmonic_analysis import (
     _WIGNER_D_LMAX,
-    _axis_third_moment_signs,
     _complex_to_real_sph_coef,
     _real_sph_harm_basis_matrix,
     _real_to_complex_sph_coef,
-    _third_moment_grid_basis,
     _wigner_d_small,
     cvt_spharm_coef_to_list,
     rotate_parameter_sphere,
@@ -244,14 +242,17 @@ class TestRotateSpharmCoeffs:
         assert np.linalg.norm(out[1] - X[1]) > 1e-3
 
     def test_coupled_flip_stays_a_first_order_representative(self):
-        # A Klein-four element leaves the l=1 ellipsoid alone, so registering
-        # the flipped coefficients recovers the canonical representative.
+        # A residual element leaves the l=1 ellipsoid alone, and the flipped
+        # coefficients are still registered: the default ("parameter") keeps
+        # them, and "shape" sends them to the same representative as X.
         X = self._coeffs(n_samples=2, seed=11)
         flip = np.diag([1.0, -1.0, -1.0])
         flipped = rotate_spharm_coeffs(X, flip, domain="coupled")
         assert np.linalg.norm(flipped - X) > 1e-6
-        again = SphericalHarmonicRegistration(scale=False).fit_transform(flipped)
-        assert_allclose(again, X, atol=1e-8)
+        kept = SphericalHarmonicRegistration(scale=False).fit_transform(flipped)
+        assert_allclose(kept, flipped, atol=1e-8)
+        shape = SphericalHarmonicRegistration(scale=False, sign_method="shape")
+        assert_allclose(shape.fit_transform(flipped), shape.fit_transform(X), atol=1e-8)
 
     def test_parameter_rotation_applies_to_an_n_dim_field(self):
         # The parameter sphere is a 2-sphere, whatever the codomain dimension is.
@@ -385,31 +386,6 @@ class TestWignerDSmall:
     def test_above_lmax_raises(self):
         with pytest.raises(NotImplementedError, match="exceeds the float64-safe"):
             _wigner_d_small(_WIGNER_D_LMAX + 1, 0.5)
-
-
-class TestThirdMomentGridBasis:
-    """Cached third-moment grid basis shared across samples."""
-
-    def test_matches_fresh_build(self):
-        l_max, n_theta, n_phi = 6, 30, 60
-        basis, weights = _third_moment_grid_basis(l_max, n_theta, n_phi)
-        theta_g = np.linspace(0.0, np.pi, n_theta)
-        phi_g = np.linspace(0.0, 2.0 * np.pi, n_phi, endpoint=False)
-        tg, pg = np.meshgrid(theta_g, phi_g, indexing="ij")
-        expected = _real_sph_harm_basis_matrix(l_max, tg.ravel(), pg.ravel())
-        assert_allclose(basis, expected)
-        assert_allclose(weights, np.sin(tg).ravel())
-
-    def test_read_only(self):
-        basis, weights = _third_moment_grid_basis(5, 30, 60)
-        assert not basis.flags.writeable
-        assert not weights.flags.writeable
-
-    def test_memoized_identity(self):
-        a = _third_moment_grid_basis(4, 30, 60)
-        b = _third_moment_grid_basis(4, 30, 60)
-        assert a[0] is b[0]
-        assert a[1] is b[1]
 
 
 def test_xyz2spherical_axes():
@@ -697,6 +673,9 @@ class TestSHANHarmonicsZero:
         assert_array_almost_equal(recon[0], expected, decimal=10)
 
 
+# The axis-aligned test surface ties the default sign rule, which warns; the
+# warning is not what these tests check.
+@pytest.mark.filterwarnings("ignore:.*were not decided by sign_method")
 class TestSHAInverseTransformLMaxTruncation:
     """Tests for ``inverse_transform(l_max=L)`` with ``L < n_harmonics``.
 
@@ -1145,20 +1124,18 @@ class TestSPHARMRegistration:
         assert diag[0] == pytest.approx(1.0, abs=1e-9)  # semi_major scaled
         assert diag[0] >= diag[1] >= diag[2] > 0  # descending, positive
 
-    def test_first_order_positive_skewness(self):
-        # Klein-four disambiguation makes the per-axis third moment positive;
-        # the first two axes keep positive skewness (the third is then fixed by
-        # det=+1, either sign).
+    def test_first_order_auto_is_parameter(self):
+        # The default chooses the sign pattern that turns the parameter
+        # sphere least.
         l_max = 3
-        n_coeffs = (l_max + 1) ** 2
         X, theta_phi, _ = _synthetic_sphere(l_max, 500, n_dim=3, seed=3)
-        sha = SphericalHarmonicAnalysis(
-            n_harmonics=l_max, n_dim=3, registration="first_order", n_jobs=1
-        )
-        out = sha.fit_transform([X], theta_phi=[theta_phi])[0].reshape(3, n_coeffs)
-        signs = _axis_third_moment_signs(out, np.eye(3), l_max)
-        assert signs[0] > 0  # positive skewness along x (no flip needed)
-        assert signs[1] > 0  # positive skewness along y
+        outs = [
+            SphericalHarmonicAnalysis(
+                n_harmonics=l_max, n_dim=3, sign_method=sign_method, n_jobs=1
+            ).fit_transform([X], theta_phi=[theta_phi])
+            for sign_method in ("auto", "parameter")
+        ]
+        np.testing.assert_array_equal(*outs)
 
     def test_first_order_codomain_invariance(self):
         l_max = 3
@@ -1176,13 +1153,21 @@ class TestSPHARMRegistration:
         c2 = sha.fit_transform([X2], theta_phi=[theta_phi])
         assert_allclose(c1, c2, atol=1e-6)
 
-    def test_first_order_parameter_so3_invariance(self):
-        # Rotating the sphere parameterization (SO(3)) and re-fitting must give
-        # the same registered coefficients.
+    @pytest.mark.parametrize("sign_method", ["auto", "codomain", "shape"])
+    def test_first_order_parameter_so3_invariance(self, sign_method):
+        # Rotating the sphere parameterization (SO(3)) and re-fitting gives
+        # the same registered coefficients under the rules that do not read
+        # the parameterization. The default ("parameter") reads it, and the
+        # registration is the same up to an element of the residual group, a
+        # sign per coefficient.
         l_max = 3
         X, theta_phi, _ = _synthetic_sphere(l_max, 800, n_dim=3, seed=7)
         sha = SphericalHarmonicAnalysis(
-            n_harmonics=l_max, n_dim=3, registration="first_order", n_jobs=1
+            n_harmonics=l_max,
+            n_dim=3,
+            registration="first_order",
+            sign_method=sign_method,
+            n_jobs=1,
         )
         c1 = sha.fit_transform([X], theta_phi=[theta_phi])
 
@@ -1196,6 +1181,8 @@ class TestSPHARMRegistration:
         )
         theta_phi_rot = xyz2spherical(xyz @ R.T)
         c2 = sha.fit_transform([X], theta_phi=[theta_phi_rot])
+        if sign_method == "auto":
+            c1, c2 = np.abs(c1), np.abs(c2)
         assert_allclose(c1, c2, atol=1e-6)
 
     def test_first_order_requires_3d(self):
@@ -1954,9 +1941,7 @@ class TestNegligibleDegree1:
         ref = reg.fit_transform(mat.ravel()[None])
         for factor in (1e-13, 1e8):
             out = reg.fit_transform(mat.ravel()[None] * factor)
-            # Up to the signs of the axes, which the third moment of the
-            # surface chooses against an absolute threshold.
-            assert_allclose(np.abs(out), np.abs(ref), atol=1e-12)
+            assert_allclose(out, ref, atol=1e-12)
 
     def test_vanishing_degree1_raises(self):
         rng = np.random.default_rng(2)

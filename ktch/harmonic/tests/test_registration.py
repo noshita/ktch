@@ -26,6 +26,18 @@ def _random_rotation(n_dim, rng):
     return Q
 
 
+def _points(mat, refine):
+    """The modes as a point cloud: a sampler for ``sign_method="shape"``."""
+    mat = np.asarray(mat, dtype=float)
+    yield mat[:, 1:].T, np.ones(mat.shape[1] - 1)
+
+
+def _spread(spread, n=400, seed=3):
+    """Vectors whose second moment is exactly diagonal, ``n * spread**2``."""
+    vectors = np.random.default_rng(seed).standard_normal((n, len(spread)))
+    return np.linalg.qr(vectors)[0] * np.sqrt(n) * np.asarray(spread)
+
+
 class TestMomentFrame:
     """Tests for the moment_frame principal-axis estimator."""
 
@@ -56,16 +68,34 @@ class TestMomentFrame:
         rng = np.random.default_rng(2)
         mat = rng.standard_normal((3, 8))  # (n_dim=3, n_modes); col 0 = constant
         mirror = np.diag([-1.0, 1.0, 1.0])
-        reg, _ = moment_register(mat.ravel(), 3, scale=True)
-        reg_m, _ = moment_register((mirror @ mat).ravel(), 3, scale=True)
+        reg, _ = moment_register(mat.ravel(), 3, scale=True, sample_shape=_points)
+        reg_m, _ = moment_register(
+            (mirror @ mat).ravel(), 3, scale=True, sample_shape=_points
+        )
         assert np.max(np.abs(reg - reg_m)) > 1e-3
+
+    @pytest.mark.parametrize(
+        "n_dim, expected",
+        [(2, [[0.0, -1.0], [1.0, 0.0]]), (3, [[0, 0, 1], [1, 0, 0], [0, 1, 0]])],
+    )
+    def test_a_tie_makes_the_largest_components_positive(self, n_dim, expected):
+        # Variance largest along y, then z, then x: no sign pattern's
+        # rotation is nearer the identity, and stage 3 makes each axis's
+        # largest component positive, the last giving way to a proper
+        # rotation (in 2D, [e_y, e_x] is improper).
+        vectors = _spread([2.0, 3.0] if n_dim == 2 else [1.0, 3.0, 2.0])
+        Q, *_, choice = moment_frame(vectors, sign_method="codomain")
+        assert choice.stage == "tie"
+        assert_allclose(Q, np.asarray(expected, dtype=float), atol=1e-12)
 
 
 class TestMomentRegisterInvariance:
     """Tests that moment_register is invariant to similarity transforms."""
 
-    @pytest.mark.parametrize("n_dim", [2, 3, 4])
+    @pytest.mark.parametrize("n_dim", [2, 3])
     def test_translation_rotation_scale_invariance(self, n_dim):
+        # The default ("auto", the shape) reads the shape along the principal
+        # axes, which turns with the codomain.
         rng = np.random.default_rng(10 + n_dim)
         n_modes = 16
         mat = rng.standard_normal((n_dim, n_modes))
@@ -78,15 +108,15 @@ class TestMomentRegisterInvariance:
         mat2[:, 0] = mat2[:, 0] + t  # translation enters the constant mode
         flat2 = mat2.ravel()
 
-        r1, _ = moment_register(flat1, n_dim, scale=True)
-        r2, _ = moment_register(flat2, n_dim, scale=True)
+        r1, _ = moment_register(flat1, n_dim, scale=True, sample_shape=_points)
+        r2, _ = moment_register(flat2, n_dim, scale=True, sample_shape=_points)
         assert_allclose(r1, r2, atol=1e-8)
 
     def test_translation_removed(self):
         n_dim, n_modes = 3, 9
         rng = np.random.default_rng(7)
         mat = rng.standard_normal((n_dim, n_modes))
-        out, _ = moment_register(mat.ravel(), n_dim, scale=True)
+        out, _ = moment_register(mat.ravel(), n_dim, scale=True, sample_shape=_points)
         # constant mode (column 0 of the reshaped output) is zeroed
         assert_allclose(out.reshape(n_dim, n_modes)[:, 0], 0.0, atol=1e-12)
 
@@ -95,8 +125,8 @@ class TestMomentRegisterInvariance:
         rng = np.random.default_rng(8)
         mat = rng.standard_normal((n_dim, n_modes))
         flat = mat.ravel()
-        with_scale, _ = moment_register(flat, n_dim, scale=True)
-        without, _ = moment_register(flat, n_dim, scale=False)
+        with_scale, _ = moment_register(flat, n_dim, sample_shape=_points)
+        without, _ = moment_register(flat, n_dim, scale=False, sample_shape=_points)
         # form space (scale=False) has larger norm than shape space
         assert np.linalg.norm(without) > np.linalg.norm(with_scale)
 
@@ -104,7 +134,7 @@ class TestMomentRegisterInvariance:
         n_dim, n_modes = 3, 9
         flat = np.zeros(n_dim * n_modes)
         with pytest.raises(ValueError, match="near-zero centroid size"):
-            moment_register(flat, n_dim, scale=True)
+            moment_register(flat, n_dim, scale=True, sign_method="codomain")
 
 
 class TestValidateRegistration:

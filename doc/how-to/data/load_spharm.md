@@ -89,10 +89,9 @@ ellalign = SphericalHarmonicRegistration(
 ```
 
 This keeps the file's own choice among the eight sign patterns of the
-parameter sphere. It therefore agrees with `*_SPHARM_ellalign.coef` for
-near-symmetric shapes too, where the default may settle on a different,
-equally valid frame of the same shape. To confirm that the parameter
-sphere was aligned upstream, check the result with
+parameter sphere, as the default (`sign_method="parameter"`) also does
+for a parameter sphere that SPHARM-PDM aligned. To confirm that the
+parameter sphere was aligned upstream, check the result with
 `canonical_form_report`:
 
 ```{code-cell} ipython3

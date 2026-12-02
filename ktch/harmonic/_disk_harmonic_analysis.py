@@ -44,6 +44,7 @@ from ._registration import (
     moment_register,
     negligible_size,
     node_chunks,
+    resolve_sign_method,
     running_direction,
     shape_choice,
     shift_score,
@@ -123,8 +124,8 @@ class DiskHarmonicAnalysis(
         ``|gamma|`` is at most 1e-9 decides nothing; cross moments of order 2
         to 4 decide what the skewness leaves open, then ``"codomain"``. It
         depends on neither the disk origin nor the pose. ``"auto"``:
-        ``"parameter"`` for ``"first_order"``; the skewness of the
-        coefficient projections for ``"moment"``. Candidates still tied keep
+        ``"parameter"`` for ``"first_order"``, ``"shape"`` for ``"moment"``.
+        Candidates still tied keep
         the current choice (for ``"moment"``, each axis with its
         largest-magnitude component positive). With ``"moment"``,
         ``"shape"`` reads the surface along the principal axes and, in 3D,
@@ -142,7 +143,7 @@ class DiskHarmonicAnalysis(
         3 floors of changing the choice is decided again on a grid twice as
         fine. ``transform`` warns once per call, with counts, for the samples
         the rule left tied to a later rule, and for those still
-        within 3 floors (not for ``"auto"`` with ``"moment"``).
+        within 3 floors.
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -413,7 +414,7 @@ class DiskHarmonicAnalysis(
             "parameter": [shift_score(theta0), shift_score(theta0 + np.pi)],
             "codomain": [np.trace(omega_inv), np.trace(half_turn @ omega_inv)],
         }
-        sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
+        sign_method = resolve_sign_method("first_order", self.sign_method)
         if sign_method == "shape":
             first = _apply(omega_inv, theta0)
             scores["shape"] = shape_choice(
@@ -616,11 +617,7 @@ class DiskHarmonicAnalysis(
             )
         warn_sign_choices(
             records,
-            sign_method=(
-                "parameter"
-                if method == "first_order" and self.sign_method == "auto"
-                else self.sign_method
-            ),
+            sign_method=resolve_sign_method(method, self.sign_method),
         )
 
         return X_transformed

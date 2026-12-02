@@ -44,6 +44,7 @@ from ._registration import (
     moment_register,
     negligible_size,
     node_chunks,
+    resolve_sign_method,
     running_direction,
     shape_choice,
     shift_score,
@@ -161,8 +162,8 @@ class EllipticFourierAnalysis(
           ``"codomain"``. The choice depends on neither the start point nor
           the pose, and suits outlines whose start points are not
           homologous.
-        - ``"auto"``: ``"parameter"`` for ``"first_order"``; the skewness
-          of the coefficient projections for ``"moment"``.
+        - ``"auto"``: ``"parameter"`` for ``"first_order"``, ``"shape"``
+          for ``"moment"``.
 
         Candidates still tied at the end keep the current choice (for
         ``"moment"``, each axis with its largest-magnitude component
@@ -176,7 +177,7 @@ class EllipticFourierAnalysis(
         of changing the choice is decided again on a grid twice as fine.
         ``transform`` warns once per call, with counts, for the samples the
         rule left tied to a later rule, and for those still
-        within 3 floors (not for ``"auto"`` with ``"moment"``).
+        within 3 floors.
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -634,11 +635,7 @@ class EllipticFourierAnalysis(
             )
         warn_sign_choices(
             records,
-            sign_method=(
-                "parameter"
-                if method == "first_order" and self.sign_method == "auto"
-                else self.sign_method
-            ),
+            sign_method=resolve_sign_method(method, self.sign_method),
         )
 
         return X_transformed
@@ -841,7 +838,7 @@ class EllipticFourierAnalysis(
         legacy_sm = (
             None if scale_method is None else self._SCALE_METHOD_TO_LEGACY[scale_method]
         )
-        sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
+        sign_method = resolve_sign_method("first_order", self.sign_method)
         if n_dim == 2:
             an, bn, cn, dn, psi, s, choice = self._normalize_2d(
                 cos_rows[0],

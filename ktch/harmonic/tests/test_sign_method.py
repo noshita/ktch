@@ -1,6 +1,7 @@
 """Tests for sign_method, the choice within the residual group of degree 1."""
 
 import warnings
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ from ktch.harmonic._registration import (
     SPHARM_PDM_FLIP_SIGNS,
     _ShapeGrid,
     choose_candidate,
+    dominant_signs,
     moment_frame,
     moment_register,
     node_chunks,
@@ -43,6 +45,7 @@ from ktch.harmonic._spherical_harmonic_analysis import (
     _register_spharm_coef,
     _spharm_shape_chunks,
     _spharm_shape_tables,
+    rotate_parameter_sphere,
 )
 
 _COEF_PATH = (
@@ -126,6 +129,15 @@ class TestChooser:
         scores = {"parameter": [0.0, 0.0], "codomain": [1.0, 1.0 + 1e-12]}
         choice = choose_candidate(scores, sign_route("parameter"))
         assert (choice.index, choice.stage) == (0, "tie")
+
+    def test_dominant_signs_take_the_first_of_near_equal_components(self):
+        # Rounding does not decide: components within the tie tolerance of the
+        # largest magnitude are tied, and the first of them gives the sign.
+        a = np.sqrt(0.5)
+        axes = np.array(
+            [[a, -a, 0.0, 0.0], [-a * (1 + 1e-14), a, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0]]
+        )
+        np.testing.assert_array_equal(dominant_signs(axes), [1.0, -1.0, -1.0, 1.0])
 
     def test_shift_score_wraps(self):
         assert shift_score(np.pi / 2) == pytest.approx(-np.pi / 2)
@@ -289,6 +301,90 @@ class TestSphericalHarmonic:
         for sign_method in ("parameter", "codomain", "shape"):
             out = self._reg(sign_method=sign_method).fit_transform(raw)
             assert_allclose(np.abs(out), np.abs(auto), atol=1e-10)
+
+    @staticmethod
+    def _tied(seed=0, l_max=4):
+        # The ellipsoid's axes lie on the coordinate axes of both domains, in
+        # an order of length other than x, y, z: no candidate's parameter or
+        # codomain rotation is nearer the identity than another's (stage 3).
+        # Registering it warns; tests that check other things ignore that.
+        rng = np.random.default_rng(seed)
+        mat = np.zeros((3, (l_max + 1) ** 2))
+        mat[:, 4:] = 0.05 * rng.standard_normal((3, mat.shape[1] - 4))
+        # Rows: codomain x, y, z. Columns: the degree-1 functions x, y, z.
+        mat[:, [3, 1, 2]] = [[0.0, 1.0, 0.0], [0.0, 0.0, 3.0], [2.0, 0.0, 0.0]]
+        return mat.ravel()[None]
+
+    @pytest.mark.filterwarnings("ignore:.*were not decided by sign_method")
+    def test_auto_is_parameter(self):
+        raw = np.vstack([self._raw(), self._tied()])
+        np.testing.assert_array_equal(
+            self._reg().fit_transform(raw),
+            self._reg(sign_method="parameter").fit_transform(raw),
+        )
+
+    @pytest.mark.parametrize("sign_method", ["parameter", "codomain"])
+    def test_stage_3_makes_the_largest_components_positive(self, sign_method):
+        # The axes, longest first, lie on the input's y, z and x: with their
+        # largest components positive, U = [e_y, e_z, e_x], proper, and
+        # W = M1^T U / sigma = [e_z, e_x, e_y].
+        raw = self._tied()
+        reg = self._reg(sign_method=sign_method).fit(raw)
+        out, record = reg._register_single(raw[0])
+        assert record.sign.stage == "tie"
+        eye = np.eye(3)
+        u_mat = eye[:, [1, 2, 0]]
+        w_mat = eye[:, [2, 0, 1]]
+        mat = raw[0].reshape(3, -1)
+        expected = u_mat.T @ rotate_parameter_sphere(mat.T, w_mat.T).T
+        assert_allclose(out, expected.ravel(), atol=1e-12)
+
+    def test_stage_3_is_the_lexicographic_maximum_of_the_dominant_signs(self):
+        # Listed from a base whose dominant signs are (+, +, +), or (+, +, -)
+        # after the fix to a proper rotation, the first candidate of any set
+        # left is the one whose dominant signs are lexicographically largest.
+        patterns = proper_sign_patterns(3)
+        for base in ([1.0, 1.0, 1.0], [1.0, 1.0, -1.0]):
+            signs = [tuple(np.multiply(base, g)) for g in patterns]
+            for size in range(1, 5):
+                for left in combinations(range(4), size):
+                    assert left[0] == max(left, key=signs.__getitem__)
+
+    @pytest.mark.filterwarnings("ignore:.*were not decided by sign_method")
+    @pytest.mark.parametrize("sign_method", ["parameter", "codomain", "shape"])
+    def test_the_choice_does_not_depend_on_the_signs_the_svd_returns(
+        self, sign_method, monkeypatch
+    ):
+        raw = np.vstack([self._raw(), self._tied()])
+        expected = self._reg(sign_method=sign_method).fit_transform(raw)
+        svd = np.linalg.svd
+        rng = np.random.default_rng(3)
+
+        def svd_with_other_signs(a, *args, **kwargs):
+            u, s, vt = svd(a, *args, **kwargs)
+            if np.shape(a) != (3, 3):
+                return u, s, vt
+            d = rng.choice([-1.0, 1.0], size=3)
+            return u * d, s, d[:, None] * vt
+
+        monkeypatch.setattr(np.linalg, "svd", svd_with_other_signs)
+        np.testing.assert_array_equal(
+            self._reg(sign_method=sign_method).fit_transform(raw), expected
+        )
+
+    @pytest.mark.filterwarnings("ignore:.*were not decided by sign_method")
+    def test_codomain_at_a_tie_does_not_depend_on_the_parameterization(self):
+        raw = self._tied()
+        turned = rotate_spharm_coeffs(raw, _random_rotation(3, 4), domain="parameter")
+        reg = self._reg(sign_method="codomain")
+        assert_allclose(reg.fit_transform(turned), reg.fit_transform(raw), atol=1e-9)
+
+    def test_auto_warns_at_a_tie(self):
+        with pytest.warns(
+            UserWarning,
+            match="1 of 1 samples were not decided by sign_method='parameter'",
+        ):
+            self._reg().fit_transform(self._tied())
 
     def test_codomain_does_not_depend_on_the_parameterization(self):
         raw = self._raw()
@@ -766,12 +862,13 @@ class TestFlip:
         assert report.label.tolist() == ["canonical"] * len(raw)
 
     @pytest.mark.parametrize(
-        "sign_method, twice_is", [("parameter", "back"), ("auto", "same")]
+        "sign_method, twice_is",
+        [("auto", "back"), ("parameter", "back"), ("shape", "same")],
     )
     def test_spharm_flip_twice(self, sign_method, twice_is):
-        # "parameter" keeps a registered input as it is, and a second flip
-        # undoes the first. The third moment ("auto") decides from the shape
-        # and applies the flip to the same choice again.
+        # "parameter" ("auto") keeps a registered input as it is, and a second
+        # flip undoes the first. "shape" decides from the shape and applies the
+        # flip to the same choice again.
         raw = TestSphericalHarmonic._raw()
         reg = TestSphericalHarmonic._reg(sign_method=sign_method, flip=1)
         once = reg.fit_transform(raw)
@@ -1213,6 +1310,61 @@ class TestShape:
         for row in out:
             gamma = _skewness(*_sampled(_spharm_shape_chunks, row.reshape(3, -1)))
             assert np.all(gamma[np.argsort(-np.abs(gamma))[:2]] > 0)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_moment_auto_is_shape(self, n_dim):
+        def both(make, *args, **kwargs):
+            return [
+                make(sign_method).fit_transform(*args, **kwargs)
+                for sign_method in ("auto", "shape")
+            ]
+
+        X = _wings() if n_dim == 2 else _curves_3d()
+        np.testing.assert_array_equal(
+            *both(
+                lambda sign_method: EllipticFourierAnalysis(
+                    n_harmonics=6,
+                    n_dim=n_dim,
+                    registration="moment",
+                    sign_method=sign_method,
+                ),
+                X,
+            )
+        )
+        X, r_theta = _disks(n_dim)
+        np.testing.assert_array_equal(
+            *both(
+                lambda sign_method: DiskHarmonicAnalysis(
+                    n_harmonics=3,
+                    n_dim=n_dim,
+                    registration="moment",
+                    sign_method=sign_method,
+                ),
+                X,
+                r_theta=r_theta,
+            )
+        )
+        raw = TestSphericalHarmonic._raw()
+        if n_dim == 2:
+            raw = raw.reshape(len(raw), 3, -1)[:, :2].reshape(len(raw), -1)
+        np.testing.assert_array_equal(
+            *both(
+                lambda sign_method: SphericalHarmonicRegistration(
+                    n_dim=n_dim, method="moment", sign_method=sign_method
+                ),
+                raw,
+            )
+        )
+
+    def test_moment_auto_warns_with_the_rule_it_resolves_to(self):
+        # A centrally symmetric outline: no statistic of the shape tells the
+        # two candidates apart, and "auto" falls back to "codomain".
+        efa = EllipticFourierAnalysis(n_harmonics=6, registration="moment")
+        with pytest.warns(
+            UserWarning,
+            match="3 of 3 samples were not decided by sign_method='shape'",
+        ):
+            efa.fit_transform(_odd_outlines())
 
 
 class TestSignAxes:

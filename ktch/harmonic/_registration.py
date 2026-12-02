@@ -36,10 +36,6 @@ from .._warnings import user_stacklevel
 # Tolerance for detecting a near-zero shape size.
 _SIZE_TOL = 1e-12
 
-# Tolerance below which a principal-axis skewness is treated as zero (the
-# shape is symmetric along that axis, so its sign is intrinsically ambiguous).
-_SKEW_TOL = 1e-9
-
 # Largest ratio sigma_min / sigma_max of the first-order singular values at
 # which the first-order block is read as degenerate (its ellipse a segment):
 # its second axis, and with it a frame built from that axis (the polar factor
@@ -538,6 +534,17 @@ def flip_parts(signs):
     return bool(signs[0] < 0), bool(signs[0] != signs[1])
 
 
+def resolve_sign_method(method, sign_method):
+    """The rule that ``sign_method`` names for the registration ``method``.
+
+    ``"auto"`` is ``"parameter"`` for ``"first_order"`` and ``"shape"`` for
+    ``"moment"``; any other value names itself.
+    """
+    if sign_method != "auto":
+        return sign_method
+    return "shape" if method == "moment" else "parameter"
+
+
 def sign_route(sign_method):
     """The anchors that ``sign_method`` tries, in order.
 
@@ -1034,9 +1041,7 @@ class SampleRecord:
     sign : SignChoice or None
         How ``sign_method`` chose the residual-group element, where a route
         of :func:`sign_route` chose it; ``None`` elsewhere (no registration,
-        ``align_parameter=False``, and the ``"auto"`` rules that still use
-        their own statistics: the SPHARM third moment and the ``moment``
-        skewness).
+        ``align_parameter=False``, and ``moment`` outside 2D and 3D).
     """
 
     direction: int = 0
@@ -1085,8 +1090,7 @@ def warn_sign_choices(records, *, sign_method):
     records : iterable of SampleRecord
         Records of the samples of one call.
     sign_method : str
-        The rule as resolved (``"parameter"`` for ``"auto"`` where it means
-        that).
+        The rule as resolved (:func:`resolve_sign_method`).
     """
     choices = [r.sign for r in records if r.sign is not None]
     n_fell = sum(c.fell_back for c in choices)
@@ -1263,7 +1267,7 @@ def warn_mixed_directions(records, *, remedy):
 
 def moment_frame(
     vectors: npt.NDArray[np.float64],
-    sign_method: str = "auto",
+    sign_method: str = "codomain",
     *,
     reference=None,
     shape=None,
@@ -1281,18 +1285,17 @@ def moment_frame(
     ----------
     vectors : ndarray of shape (n_modes, n_dim)
         Coefficient vectors of all non-constant modes (one row per mode).
-    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
-        How the signs of the axes are chosen. ``"auto"``: the skewness of the
-        mode projections (positive skew), falling back to the
-        largest-magnitude component for (near-)symmetric axes.
-        ``"parameter"``: the proper sign pattern whose rotation ``Q.T`` is
-        nearest ``reference`` (largest trace of ``Q.T reference.T``), then
-        ``"codomain"``. ``"codomain"``: the proper sign pattern whose rotation
-        ``Q.T`` is nearest the identity (largest trace). ``"shape"``: the
-        proper sign pattern that :func:`shape_choice` keeps for the shape seen
-        along the principal axes, then ``"codomain"``. At an exact tie
-        (stage 3), each axis with its largest-magnitude component positive
-        (:func:`dominant_signs`), the last giving way to a proper rotation.
+    sign_method : {"parameter", "codomain", "shape"}, default="codomain"
+        How the signs of the axes are chosen (:func:`moment_register`
+        resolves ``"auto"``). ``"parameter"``: the proper sign pattern whose
+        rotation ``Q.T`` is nearest ``reference`` (largest trace of
+        ``Q.T reference.T``), then ``"codomain"``. ``"codomain"``: the proper
+        sign pattern whose rotation ``Q.T`` is nearest the identity (largest
+        trace). ``"shape"``: the proper sign pattern that :func:`shape_choice`
+        keeps for the shape seen along the principal axes, then
+        ``"codomain"``. At an exact tie (stage 3), each axis with its
+        largest-magnitude component positive (:func:`dominant_signs`), the
+        last giving way to a proper rotation.
     reference : ndarray of shape (n_dim, n_dim), optional
         The rotation ``sign_method="parameter"`` keeps nearest: the codomain
         rotation of ``align_parameter=False``. Required for that rule.
@@ -1317,7 +1320,8 @@ def moment_frame(
     eigenvalues : ndarray of shape (n_dim,)
         Variances along the principal axes (descending).
     choice : SignChoice or None
-        How a route chose the signs (``None`` for ``"auto"``).
+        How the route chose the signs (``None`` outside 2D and 3D, where only
+        stage 3 applies).
     """
     vectors = np.asarray(vectors, dtype=float)
     n_dim = vectors.shape[1]
@@ -1329,32 +1333,16 @@ def moment_frame(
     w = w[order]
     Q = V[:, order]
 
-    if sign_method == "auto":
-        # Sign convention: positive skewness of the projections along each
-        # axis (rotation-invariant). For symmetric axes (near-zero skew) fall
-        # back to a deterministic largest-magnitude rule.
-        proj = vectors @ Q  # (n_modes, n_dim)
-        skew = np.sum(proj**3, axis=0)
-        for j in range(n_dim):
-            if abs(skew[j]) > _SKEW_TOL:
-                if skew[j] < 0:
-                    Q[:, j] = -Q[:, j]
-            else:
-                col = Q[:, j]
-                k = int(np.argmax(np.abs(col)))
-                if col[k] < 0:
-                    Q[:, j] = -col
-    else:
-        # Stage 3 first, as the candidates are listed from it: each axis with
-        # its largest-magnitude component positive.
-        Q = Q * dominant_signs(Q)
+    # Stage 3 first, as the candidates are listed from it: each axis with
+    # its largest-magnitude component positive.
+    Q = Q * dominant_signs(Q)
 
     # A proper rotation: flip the least-significant axis when needed.
     if n_dim > 0 and np.linalg.det(Q) < 0:
         Q[:, -1] = -Q[:, -1]
 
     choice = None
-    if sign_method != "auto" and n_dim in (2, 3):
+    if n_dim in (2, 3):
         patterns = proper_sign_patterns(n_dim)
         diag = np.diag(Q)
         scores = {"codomain": [float(g @ diag) for g in patterns]}
@@ -1409,10 +1397,11 @@ def moment_register(
         Divide by ``centroid_size`` (shape space) when ``True``; keep size
         (form space) when ``False``.
     sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
-        How the signs of the principal axes are chosen. ``"parameter"`` keeps
-        the registration nearest the frame of ``align_parameter=False``, the
-        codomain rotation that :func:`first_order_polar_frame` takes from
-        ``first_order_block``. See :func:`moment_frame`.
+        How the signs of the principal axes are chosen; ``"auto"`` is
+        ``"shape"``. ``"parameter"`` keeps the registration nearest the
+        frame of ``align_parameter=False``, the codomain rotation that
+        :func:`first_order_polar_frame` takes from ``first_order_block``.
+        See :func:`moment_frame`.
     first_order_block : ndarray of shape (n_dim, 2) or (3, 3), optional
         The input's first-order block, as :func:`first_order_polar_frame`
         reads it. Required for ``sign_method="parameter"``.
@@ -1444,6 +1433,7 @@ def moment_register(
         ``sign_method="parameter"`` and the first-order block determines no
         frame (:func:`first_order_polar_frame`).
     """
+    sign_method = resolve_sign_method("moment", sign_method)
     coef_flat = np.asarray(coef_flat, dtype=float)
     n_modes = coef_flat.shape[0] // n_dim
     mat = coef_flat.reshape(n_dim, n_modes).copy()
@@ -1641,9 +1631,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         )
         warn_sign_choices(
             [record for _, record in results],
-            # Only a route records a choice. The SPHARM route never runs
-            # under "auto" (its third moment), and the rule's name is passed.
-            sign_method=self.sign_method,
+            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
         )
         return np.stack([coef for coef, _ in results])
 
