@@ -26,7 +26,7 @@ from sklearn.base import (
 )
 from sklearn.utils.parallel import Parallel, delayed
 
-from ._registration import moment_register
+from ._registration import _DEGREE1_RATIO_TOL, moment_register
 
 # Tolerance for detecting degenerate (near-zero) geometric quantities
 # (arc length, semi-axes, phase-angle denominator).
@@ -856,9 +856,10 @@ class EllipticFourierAnalysis(
         ``[alpha, beta, gamma, phi, scale]``.
         """
         # Extract geometric parameters of the 1st harmonic
-        phi1, a1, b1, alpha1, beta1, gamma1 = _compute_ellipse_geometry_3d(
+        phi1, a1, b1, frame1 = _ellipse_frame_3d(
             an[1], bn[1], cn[1], dn[1], en[1], fn[1]
         )
+        alpha1, beta1, gamma1 = _ellipse_euler_zxz(frame1)
 
         # Handle degenerate 1st harmonic
         if a1 < _DEGENERACY_TOL:
@@ -879,8 +880,10 @@ class EllipticFourierAnalysis(
             area1 = np.pi * a1 * b1
             scale = np.sqrt(area1)
 
-        # 2. Reorientation matrix (Omega1_inv = Omega1^T)
-        Omega1 = rotation_matrix_3d_euler_zxz(alpha1, beta1, gamma1)
+        # 2. Reorientation matrix (Omega1_inv = Omega1^T). The frame built from
+        # the coefficients is applied as it is; rebuilding it from the Euler
+        # angles loses precision near beta = 0 or pi.
+        Omega1 = frame1
         Omega1_inv = Omega1.T
 
         n_harmonics = len(an) - 1
@@ -1168,6 +1171,44 @@ def _compute_ellipse_geometry_3d(
     gamma : float
         Third Euler angle (ZXZ convention).
     """
+    phi, a, b, frame = _ellipse_frame_3d(xc, xs, yc, ys, zc, zs)
+    if a < _DEGENERACY_TOL:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    alpha, beta, gamma = _ellipse_euler_zxz(frame)
+    return phi, a, b, alpha, beta, gamma
+
+
+def _is_segment(a, b):
+    """Whether a first-order ellipse with semi-axes ``a >= b`` is a segment.
+
+    Relative to the ellipse's size, so that the reading does not depend on
+    the units of the coordinates.
+    """
+    return b <= _DEGREE1_RATIO_TOL * a
+
+
+def _ellipse_frame_3d(
+    xc: float,
+    xs: float,
+    yc: float,
+    ys: float,
+    zc: float,
+    zs: float,
+) -> tuple[float, float, float, np.ndarray]:
+    """Phase, semi-axes and orientation matrix of a 3D ellipse.
+
+    Returns ``(phi, a, b, Omega)`` with ``[xc, yc, zc]^T = Omega @ [a cos(phi),
+    b sin(phi), 0]^T`` and ``[xs, ys, zs]^T = Omega @ [-a sin(phi), b cos(phi),
+    0]^T``. ``Omega`` is built from the coefficients directly, its second
+    column made orthogonal to the first: both are differences of vectors of
+    length ``a``, so for a thin ellipse the second carries a rounding error
+    of about ``eps * a / b`` that would otherwise leave ``Omega`` short of a
+    rotation. A segment (:func:`_is_segment`) has no second axis: its frame
+    completes the major axis with the coordinate axis least aligned with it,
+    a convention, since the first harmonic does not determine the turn about
+    the major axis. For a degenerate ellipse (``a < _DEGENERACY_TOL``)
+    everything is zero.
+    """
     sum_c2 = xc**2 + yc**2 + zc**2
     sum_s2 = xs**2 + ys**2 + zs**2
     dot_cs = xc * xs + yc * ys + zc * zs
@@ -1197,10 +1238,18 @@ def _compute_ellipse_geometry_3d(
     phi = phi_0
 
     a = np.sqrt(max(a2, 0.0))
-    b = np.sqrt(max(b2, 0.0))
 
     if a < _DEGENERACY_TOL:
-        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, np.zeros((3, 3))
+
+    coef_c = np.array([xc, yc, zc])
+    coef_s = np.array([xs, ys, zs])
+
+    # The semi-minor axis from |c x s| = a b. The expanded quadratic form b2
+    # above is a difference of terms of size a**2, so its square root has a
+    # relative error eps / (b / a)**2 for a thin ellipse; this one has
+    # eps / (b / a). b2 is still used to order the axes.
+    b = float(np.linalg.norm(np.cross(coef_c, coef_s))) / a
 
     cos_phi = np.cos(phi)
     sin_phi = np.sin(phi)
@@ -1213,37 +1262,41 @@ def _compute_ellipse_geometry_3d(
     #   col0 = (cos(phi)*[xc,yc,zc] - sin(phi)*[xs,ys,zs]) / a
     #   col1 = (sin(phi)*[xc,yc,zc] + cos(phi)*[xs,ys,zs]) / b
 
-    coef_c = np.array([xc, yc, zc])
-    coef_s = np.array([xs, ys, zs])
-
     col0 = (cos_phi * coef_c - sin_phi * coef_s) / a
 
-    if b < _DEGENERACY_TOL:
-        col1 = np.zeros(3)
-        col2 = np.zeros(3)
+    if _is_segment(a, b):
+        helper = np.eye(3)[int(np.argmin(np.abs(col0)))]
+        col1 = helper - (helper @ col0) * col0
     else:
-        col1 = (sin_phi * coef_c + cos_phi * coef_s) / b
-        col2 = np.cross(col0, col1)
+        col1 = sin_phi * coef_c + cos_phi * coef_s
+        col1 = col1 - (col0 @ col1) * col0
+    col1 = col1 / np.linalg.norm(col1)
+    col2 = np.cross(col0, col1)
 
-    # Rotation matrix entries
-    Omega_11, Omega_21, Omega_31 = col0
-    Omega_12, Omega_22, Omega_32 = col1
-    Omega_13, Omega_23, Omega_33 = col2
+    return float(phi), float(a), float(b), np.column_stack([col0, col1, col2])
 
-    # Extract Euler angles (ZXZ) from the rotation matrix
-    cos_beta = np.clip(Omega_33, -1.0, 1.0)
-    beta = float(np.arccos(cos_beta))
+
+def _ellipse_euler_zxz(frame: np.ndarray) -> tuple[float, float, float]:
+    """ZXZ Euler angles ``(alpha, beta, gamma)`` of an ellipse's orientation matrix.
+
+    ``beta = arctan2(hypot(Omega31, Omega32), Omega33)`` keeps full precision
+    near 0 and pi, where ``arccos(Omega33)`` loses it; for a curve with exactly
+    constant z the four z entries are exactly 0, so ``beta`` is exactly 0 or pi
+    and the gimbal-lock branch recovers the in-plane angle.
+    """
+    (o11, o12, o13), (o21, o22, o23), (o31, o32, o33) = frame
+    beta = float(np.arctan2(np.hypot(o31, o32), o33))
 
     if abs(np.sin(beta)) < _GIMBAL_TOL:
         # Gimbal lock
         gamma = 0.0
-        alpha = float(np.arctan2(Omega_21, Omega_11))
+        alpha = float(np.arctan2(o21, o11))
     else:
         sin_beta = np.sin(beta)
-        gamma = float(np.arctan2(Omega_31 / sin_beta, Omega_32 / sin_beta))
-        alpha = float(np.arctan2(Omega_13 / sin_beta, -Omega_23 / sin_beta))
+        gamma = float(np.arctan2(o31 / sin_beta, o32 / sin_beta))
+        alpha = float(np.arctan2(o13 / sin_beta, -o23 / sin_beta))
 
-    return float(phi), float(a), float(b), alpha, beta, float(gamma)
+    return alpha, beta, gamma
 
 
 def _cse(dx: np.ndarray, dt: np.ndarray, n_harmonics: int) -> np.ndarray:

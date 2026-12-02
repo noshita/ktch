@@ -10,6 +10,7 @@ from ktch.harmonic._disk_harmonic_analysis import (
     _complex_to_real_coef,
     _cvt_dha_coef_to_list,
     _disk_harm_basis_matrix,
+    _first_order_frame,
     _real_to_complex_coef,
     disk_harm,
     xy2polar,
@@ -880,25 +881,64 @@ class TestDHARegistration:
         c2 = dha.fit_transform([v2], r_theta=[r_theta])
         assert_allclose(c1, c2, atol=1e-6)
 
-    @pytest.mark.xfail(
-        reason="Inherent first-order limitation: the major-axis direction is "
-        "not fixed by the degree-1 ellipse, so a disk rotation can flip it for "
-        "some shapes.",
-        strict=False,
-    )
-    def test_first_order_disk_rotation_invariance_2d(self):
+    @staticmethod
+    def _h2(n_max, n_dim):
+        """Signs of h2 (codomain -I with a half turn of the disk) per flat entry.
+
+        h2 multiplies the mode of angular order m by (-1)**(|m| + 1); the m = 0
+        modes change sign too.
+        """
+        signs = np.array(
+            [(-1.0) ** (abs(m) + 1) for n in range(n_max + 1) for m in range(-n, n + 1)]
+        )
+        return np.tile(signs, n_dim)
+
+    @staticmethod
+    def _theta0(vertices, r_theta, n_max):
+        """first_order's major-axis phase, from the unregistered first-order modes."""
+        raw = DiskHarmonicAnalysis(
+            n_harmonics=n_max, n_dim=2, registration=None, n_jobs=1
+        ).fit_transform([vertices], r_theta=[r_theta])
+        mat = np.asarray(raw)[0].reshape(2, (n_max + 1) ** 2)
+        # (n, m) = (1, 1) is the cosine mode, (1, -1) the sine mode.
+        return _first_order_frame(mat[:, 3], mat[:, 1])[1]
+
+    @pytest.mark.parametrize("alpha", [0.9, 0.5, -0.4, 1.7, -2.5])
+    def test_first_order_disk_rotation_flips_as_theta0_predicts(self, alpha):
+        # first_order keeps the end of the major axis at the phase theta0 in
+        # (-pi/2, pi/2]. Rotating the disk by alpha moves it to theta0 + alpha;
+        # outside (-pi/2, pi/2] the other end is kept, and the result is
+        # h2 . R(x) instead of R(x). The direction of the major axis is not
+        # fixed by degree 1, so this is the exact expectation, not a defect.
         n_max = 3
         vertices, r_theta, _ = _generate_synthetic_surface(n_max, 600, n_dim=2, seed=17)
         dha = DiskHarmonicAnalysis(
             n_harmonics=n_max, n_dim=2, registration="first_order", n_jobs=1
         )
-        c1 = dha.fit_transform([vertices], r_theta=[r_theta])
+        c1 = np.asarray(dha.fit_transform([vertices], r_theta=[r_theta]))
 
-        alpha = 0.9
+        theta0 = self._theta0(vertices, r_theta, n_max)
+        assert -np.pi / 2 < theta0 <= np.pi / 2
         r_theta2 = r_theta.copy()
         r_theta2[:, 1] = r_theta[:, 1] + alpha
-        c2 = dha.fit_transform([vertices], r_theta=[r_theta2])
-        assert_allclose(c1, c2, atol=1e-6)
+        c2 = np.asarray(dha.fit_transform([vertices], r_theta=[r_theta2]))
+
+        flipped = not (-np.pi / 2 < theta0 + alpha <= np.pi / 2)
+        expected = c1 * self._h2(n_max, 2) if flipped else c1
+        assert_allclose(c2, expected, atol=1e-6)
+
+    def test_first_order_half_turn_of_the_disk_gives_h2(self):
+        # A disk rotation by pi always moves theta0 out of (-pi/2, pi/2].
+        n_max = 3
+        vertices, r_theta, _ = _generate_synthetic_surface(n_max, 600, n_dim=2, seed=17)
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=n_max, n_dim=2, registration="first_order", n_jobs=1
+        )
+        c1 = np.asarray(dha.fit_transform([vertices], r_theta=[r_theta]))
+        r_theta2 = r_theta.copy()
+        r_theta2[:, 1] = r_theta[:, 1] + np.pi
+        c2 = np.asarray(dha.fit_transform([vertices], r_theta=[r_theta2]))
+        assert_allclose(c2, c1 * self._h2(n_max, 2), atol=1e-6)
 
     def test_first_order_requires_2d_3d(self):
         vertices, r_theta, _ = _generate_synthetic_surface(2, 200, n_dim=1, seed=1)

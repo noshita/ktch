@@ -77,7 +77,7 @@ efa_3d = EllipticFourierAnalysis(n_harmonics=20, n_dim=3)
 coefficients_3d = efa_3d.fit_transform(outlines_3d)
 ```
 
-3D normalization follows the algorithm described in Godefroy et al. (2012), removing size, orientation (via Euler ZXZ decomposition), and starting point variation from the first-harmonic ellipse.
+3D normalization follows the algorithm described in Godefroy et al. (2012), removing size, orientation, and starting point variation from the first-harmonic ellipse.
 
 ### General Codomain Dimension
 

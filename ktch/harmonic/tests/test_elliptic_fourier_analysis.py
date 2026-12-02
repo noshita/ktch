@@ -14,6 +14,7 @@ from ktch.datasets import load_outline_mosquito_wings
 from ktch.harmonic import EllipticFourierAnalysis
 from ktch.harmonic._elliptic_fourier_analysis import (
     _compute_ellipse_geometry_3d,
+    _ellipse_frame_3d,
     rotation_matrix_3d_euler_zxz,
 )
 
@@ -644,6 +645,27 @@ class TestComputeEllipseGeometry3d:
         assert len(result) == 6
         for val in result:
             assert isinstance(val, (float, np.floating))
+
+    @pytest.mark.parametrize("ratio", [1e-4, 1e-6, 1e-8])
+    def test_semi_minor_axis_of_a_thin_ellipse(self, ratio):
+        """b keeps its relative precision on a thin ellipse (b / a small).
+
+        From the expanded quadratic form the relative error of b grows as
+        eps / (b / a)**2 (about 1 at b / a = 1e-8); from |c x s| / a it grows
+        only as eps / (b / a). The tolerance, 10 eps / (b / a), tells the two
+        apart at every ratio tested.
+        """
+        rng = np.random.default_rng(3)
+        for _ in range(50):
+            alpha, gamma, phi = rng.uniform(-np.pi, np.pi, 3)
+            beta = rng.uniform(0.1, 3.0)
+            xc, xs, yc, ys, zc, zs = _make_ellipse_coefficients(
+                1.0, ratio, alpha, beta, gamma, phi
+            )
+            _, a_est, b_est, *_ = _compute_ellipse_geometry_3d(xc, xs, yc, ys, zc, zs)
+            assert a_est == pytest.approx(1.0, rel=1e-12)
+            tol = 10 * np.finfo(float).eps / ratio
+            assert b_est == pytest.approx(ratio, rel=tol, abs=0.0)
 
 
 def _make_3d_outline(n_harmonics=6, t_num=360, rng=None):
@@ -2308,6 +2330,119 @@ class TestCoplanar3dNormalization:
         coef_near = efa.fit_transform([coords_near])
 
         assert_array_almost_equal(coef_exact, coef_near, decimal=8)
+
+    @pytest.mark.parametrize(
+        "flip", [np.eye(3), np.diag([1.0, -1.0, -1.0])], ids=["normal+z", "normal-z"]
+    )
+    def test_in_plane_rotation_is_removed(self, flip):
+        """A contour with z exactly 0, turned in its plane, registers to one result.
+
+        The z entries of the orientation matrix are exactly 0. With beta taken
+        as arccos(Omega33), Omega33 rounding to 1 - 1.1e-16 put beta just above
+        the gimbal-lock tolerance, and arctan2(0, 0) lost the in-plane angle.
+        """
+        t = np.linspace(0, 2 * np.pi, 201)[:-1]
+        contour = np.stack(
+            [
+                np.cos(t) + 0.3 * np.cos(2 * t) + 0.1 * np.sin(3 * t),
+                0.6 * np.sin(t) + 0.2 * np.sin(2 * t) - 0.05 * np.cos(3 * t),
+            ],
+            axis=1,
+        )
+        n_harmonics = 6
+        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=True)
+        harmonics = np.ones(6 * (n_harmonics + 1), dtype=bool)
+        harmonics[:: n_harmonics + 1] = False  # the offsets turn with the contour
+        outs = []
+        for ang in np.linspace(0, 2 * np.pi, 72, endpoint=False):
+            c, s = np.cos(ang), np.sin(ang)
+            rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            X = np.column_stack([contour, np.zeros_like(t)]) @ (flip @ rz).T
+            outs.append(efa.fit_transform([X])[0][harmonics])
+        outs = np.array(outs)
+        np.testing.assert_allclose(
+            outs, np.broadcast_to(outs[0], outs.shape), atol=1e-12
+        )
+
+    @pytest.mark.parametrize("a", [1.0, 100.0])
+    @pytest.mark.parametrize("ratio", [1e-3, 1e-6, 1e-9, 1e-11])
+    def test_frame_of_a_thin_ellipse_is_a_rotation(self, a, ratio):
+        """The frame applied to the coefficients is orthogonal however thin.
+
+        Its second column is a difference of vectors of length a that leaves
+        length b, so without orthogonalisation it carries an error of about
+        eps * a / b (1e-4 at b / a = 1e-12).
+        """
+        rng = np.random.default_rng(5)
+        for _ in range(50):
+            alpha, gamma, phi = rng.uniform(-np.pi, np.pi, 3)
+            beta = rng.uniform(0.1, 3.0)
+            coeffs = _make_ellipse_coefficients(a, a * ratio, alpha, beta, gamma, phi)
+            _, _, _, frame = _ellipse_frame_3d(*coeffs)
+            np.testing.assert_allclose(frame.T @ frame, np.eye(3), atol=1e-14)
+            assert np.linalg.det(frame) == pytest.approx(1.0, abs=1e-14)
+
+    @pytest.mark.parametrize("size", [1.0, 50.0])
+    def test_a_doubly_traced_curve_registers_whatever_its_size(self, size):
+        """An open curve traced there and back keeps its harmonics' sizes.
+
+        Its first harmonic is a segment up to rounding (b about eps * a), which
+        must be read relative to a: an absolute threshold let a curve of size
+        50 through as an ellipse with an arbitrary second axis.
+        """
+        s = np.linspace(0, 1, 80)
+        rng = np.random.default_rng(0)
+        P = rng.normal(size=(4, 3))
+        curve = size * (
+            np.outer(s, P[0])
+            + 0.3 * np.outer(np.sin(2 * s), P[1])
+            + 0.4 * np.outer(s**2, P[2])
+            + 0.1 * np.outer(np.cos(3 * s), P[3])
+        )
+        X = np.vstack([curve, curve[-2:0:-1]])
+        n_harmonics = 8
+        raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
+        reg = EllipticFourierAnalysis(
+            n_dim=3, n_harmonics=n_harmonics, norm=True, norm_method="semi_major_axis"
+        )
+        before = raw.fit_transform([X])[0].reshape(3, 2, n_harmonics + 1)[:, :, 1:]
+        after = reg.fit_transform([X])[0].reshape(3, 2, n_harmonics + 1)[:, :, 1:]
+        # The first harmonic is a segment: its semi-major axis is the norm of
+        # its block.
+        a = np.linalg.norm(before[:, :, 0])
+        np.testing.assert_allclose(
+            np.linalg.norm(after, axis=(0, 1)) * a,
+            np.linalg.norm(before, axis=(0, 1)),
+            rtol=1e-12,
+        )
+
+    def test_the_major_axis_of_a_segment_goes_to_x(self):
+        """A segment-like first harmonic is registered with its major axis on x.
+
+        An open curve traced there and back has sine coefficients 0 up to
+        rounding, so its first harmonic is a segment. Its frame was rebuilt
+        from the Euler angles of a frame with zero second and third columns,
+        which put the major axis elsewhere.
+        """
+        s = np.linspace(0, 1, 60)
+        rng = np.random.default_rng(7)
+        n_harmonics = 4
+        efa = EllipticFourierAnalysis(
+            n_dim=3, n_harmonics=n_harmonics, norm=True, norm_method="semi_major_axis"
+        )
+        for _ in range(10):
+            P = rng.normal(size=(3, 3))
+            curve = (
+                np.outer(s, P[0])
+                + 0.3 * np.outer(s**2, P[1])
+                + 0.1 * np.outer(np.sin(3 * s), P[2])
+            )
+            X = np.vstack([curve, curve[-2:0:-1]])
+            out = efa.fit_transform([X])[0].reshape(3, 2, n_harmonics + 1)
+            np.testing.assert_allclose(
+                np.abs(out[:, 0, 1]), [1.0, 0.0, 0.0], atol=1e-12
+            )
+            np.testing.assert_allclose(out[:, 1, 1], 0.0, atol=1e-12)
 
 
 class TestNyquistLimit:

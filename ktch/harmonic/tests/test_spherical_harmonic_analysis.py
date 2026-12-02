@@ -117,6 +117,20 @@ class TestRotateParameterSphere:
         direct = rotate_parameter_sphere(coef, R2 @ R1)
         assert_allclose(composed, direct, atol=1e-9)
 
+    @pytest.mark.parametrize("beta", [0.0, 5e-8, 0.7, np.pi - 5e-8, np.pi])
+    def test_degree1_rotates_by_the_matrix_near_gimbal_lock(self, beta):
+        # p -> R p re-indexes the parameter sphere, so the degree-1 columns
+        # (real S_1^1, S_1^-1, S_1^0 are x, y, z) become R @ C. Within 1e-7 of
+        # beta = 0 or pi, scipy's as_euler drops the third angle; the rotation
+        # must stay exact there too.
+        _, _, _, coef = self._setup(9)
+        R = sp.spatial.transform.Rotation.from_euler(
+            "ZYZ", [0.3, beta, 1.1]
+        ).as_matrix()
+        got = rotate_parameter_sphere(coef, R)
+        xyz = [3, 1, 2]
+        assert_allclose(got[xyz], R @ coef[xyz], atol=1e-13)
+
 
 class TestRotateSpharmCoeffs:
     """Domain-aware rotation of flat SPHARM coefficients."""

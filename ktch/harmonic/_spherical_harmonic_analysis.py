@@ -1123,11 +1123,7 @@ def rotate_parameter_sphere(
     if parity:
         rot = -rot  # -R is proper for 3x3; the inversion adds (-1)**l per degree
 
-    with warnings.catch_warnings():
-        # At gimbal lock (beta = 0 or pi) the ZYZ split is non-unique, but any
-        # valid decomposition yields the same D^l(R); scipy's warning is benign.
-        warnings.simplefilter("ignore", UserWarning)
-        alpha, beta, gamma = Rotation.from_matrix(rot).as_euler("ZYZ")
+    alpha, beta, gamma = _zyz_euler_angles(rot)
     cc = _real_to_complex_sph_coef(coef.astype(np.complex128))
     out = np.empty_like(cc)
     for l in range(l_max + 1):
@@ -1137,6 +1133,26 @@ def rotate_parameter_sphere(
         out[l * l : (l + 1) ** 2] = block
     rotated = _complex_to_real_sph_coef(out)
     return rotated[:, 0] if squeeze else rotated
+
+
+def _zyz_euler_angles(rot):
+    """ZYZ Euler angles ``(alpha, beta, gamma)`` of a proper rotation.
+
+    ``rot == Rz(alpha) @ Ry(beta) @ Rz(gamma)`` to round-off for every
+    ``beta``. The angles come from the quaternion ``(x, y, z, w)`` by the
+    half-angle formulas ``(alpha + gamma) / 2 = arctan2(z, w)`` and
+    ``(alpha - gamma) / 2 = arctan2(-x, y)`` (Bernardes and Viollet 2022), with
+    no gimbal-lock branch. scipy's ``Rotation.as_euler`` uses the same formulas
+    but treats ``beta`` within 1e-7 of 0 or pi as gimbal lock and sets the third
+    angle to 0; the angles it returns then rebuild a rotation that is off by up
+    to ``2 sqrt(2) |sin(gamma / 2)| min(beta, pi - beta)``. Splitting the
+    angles from matrix entries instead is off by ``eps / min(beta, pi - beta)``.
+    """
+    x, y, z, w = Rotation.from_matrix(rot).as_quat()
+    half_sum = np.arctan2(z, w)
+    half_diff = np.arctan2(-x, y)
+    beta = 2.0 * np.arctan2(np.hypot(x, y), np.hypot(z, w))
+    return float(half_sum + half_diff), float(beta), float(half_sum - half_diff)
 
 
 def _real_sph_harm_y(

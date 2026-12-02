@@ -30,6 +30,12 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 # Tolerance for detecting a near-zero shape size.
 _SIZE_TOL = 1e-12
 
+# Largest ratio sigma_min / sigma_max of the first-order singular values at
+# which the first-order ellipse is read as a segment: its second axis, and
+# with it the frame registration builds from that axis, is then not
+# determined.
+_DEGREE1_RATIO_TOL = 1e-12
+
 # Tolerance below which a principal-axis skewness is treated as zero (the
 # shape is symmetric along that axis, so its sign is intrinsically ambiguous).
 _SKEW_TOL = 1e-9
