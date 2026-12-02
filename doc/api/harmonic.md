@@ -32,6 +32,7 @@
    :toctree: generated/
    :template: base.rst
    
+   harmonic.canonical_form_report
    harmonic.disk_harm
    harmonic.rotate_spharm_coeffs
    harmonic.rotation_matrix_2d

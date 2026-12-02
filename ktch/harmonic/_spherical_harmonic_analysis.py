@@ -591,12 +591,14 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         "moment": {None, "centroid_size"},
     }
 
-    def _resolve_method(self):
+    def _resolve_method(self, l_max=None):
         """Resolve ``"auto"`` to ``"first_order"`` (3D surface with l>=1) or
-        ``None``.
+        ``None``. ``l_max`` defaults to the one inferred in ``fit``.
         """
+        if l_max is None:
+            l_max = self._l_max
         if self.method == "auto":
-            if self.n_dim == 3 and self._l_max >= 1:
+            if self.n_dim == 3 and l_max >= 1:
                 return "first_order"
             return None
         return self.method
