@@ -272,9 +272,13 @@ class DiskHarmonicAnalysis(
         # Translation: drop the constant mode.
         out[:, _idx(0, 0)] = 0.0
 
-        # Direction correction: canonicalize the disk traversal direction by
-        # the sign of the registered first-order sine (y-component)
-        if out[1, _idx(1, -1)] < 0:
+        # Direction correction (2D only): canonicalize the disk traversal
+        # direction by the sign of the registered first-order sine
+        # (y-component). In 3D that sign is never negative when the frame's
+        # second axis is the semi-minor axis vector, and only rounding when a
+        # segment-like first order completes that axis from a coordinate
+        # axis; the disk orientation is kept.
+        if n_dim == 2 and out[1, _idx(1, -1)] < 0:
             for n in range(1, n_max + 1):
                 for mm in range(1, n + 1):
                     out[:, _idx(n, -mm)] *= -1

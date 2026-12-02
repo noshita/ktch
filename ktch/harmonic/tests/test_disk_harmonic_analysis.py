@@ -1134,3 +1134,15 @@ class TestDHASegmentFirstOrder:
             scale_method="semi_major_axis",
         )
         assert np.all(np.isfinite(ok.fit_transform([X], r_theta=[np.c_[r, theta]])))
+
+    def test_a_segment_keeps_the_disk_direction_in_3d(self):
+        X, r, theta = self._segment_surface(3, seed=4)
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=4, n_dim=3, registration="first_order", scale=False
+        )
+        out = dha.fit_transform([X], r_theta=[np.c_[r, theta]])[0].reshape(3, 25)
+        rev = dha.fit_transform([X], r_theta=[np.c_[r, -theta]])[0].reshape(3, 25)
+        negative_m = [n * n + n - m for n in range(1, 5) for m in range(1, n + 1)]
+        expected = out.copy()
+        expected[:, negative_m] *= -1
+        assert_allclose(rev, expected, atol=1e-10)

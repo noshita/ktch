@@ -92,9 +92,14 @@ class EllipticFourierAnalysis(
         ``"ellipse_area"`` raises ``ValueError`` for a sample whose
         first-order ellipse is a segment, which has no area.
     align_parameter : bool, default=True
-        Whether to align the parameter domain (phase) in ``"first_order"``.
-        Only ``True`` is implemented (it is always applied); ``False`` raises
-        ``NotImplementedError``.
+        Whether to align the parameter domain in ``"first_order"``: the start
+        point (phase) and, in 2D, the running direction. A 2D outline whose
+        first-harmonic ellipse runs clockwise is reversed (``t -> -t``) so that
+        the same shape digitized in either direction gives the same
+        coefficients (see :func:`orient_counterclockwise` for how this compares
+        with the outline's signed area). The running direction of
+        a 3D curve is kept. Only ``True`` is implemented (it is always
+        applied); ``False`` raises ``NotImplementedError``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -150,8 +155,12 @@ class EllipticFourierAnalysis(
     (e.g., [Lestrel_1997]_, [Lestrel_et_al_1997]_, and [Godefroy_et_al_2012]_).
 
     For 3D data (``n_dim=3``), ``"first_order"`` registration follows
-    Godefroy et al. (2012) §3.1: rescaling by the 1st harmonic ellipse area,
-    reorientation using ZXZ Euler angles, phase shift, and direction correction.
+    Godefroy et al. (2012): rescaling by the 1st harmonic ellipse area,
+    reorientation by the 1st harmonic frame, and phase shift. Their direction
+    correction (the sign of the y-sine component) is not applied: with the
+    frame's second axis taken from the semi-minor axis vector, that sign is
+    never negative. The running direction of a 3D curve is kept, and it decides
+    which side of the curve's plane faces +z.
 
     When ``return_transform=True`` with registered data, extra values
     are appended to the output:
@@ -645,6 +654,13 @@ class EllipticFourierAnalysis(
                 sin_rows[1],
                 scale_method=legacy_sm,
             )
+            # A clockwise outline (negative registered first-order y-sine) is
+            # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
+            # the same shape traced the other way round gives the same
+            # coefficients.
+            if dn[1] < 0:
+                bn = -bn
+                dn = -dn
             rows = [an, bn, cn, dn]
             extras = [psi, s]
         elif n_dim == 3:
@@ -848,16 +864,15 @@ class EllipticFourierAnalysis(
         ``scale_method`` accepts the legacy values ``"area"`` /
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
 
-        Applies the 4-step normalization algorithm:
+        Applies the 3-step normalization algorithm:
         1. Rescaling by a scale factor determined by ``scale_method``
            (``None`` resolves to ``"area"`` for 3D):
 
            - ``"area"``: ``scale = sqrt(pi * a1 * b1)``
            - ``"semi_major_axis"``: ``scale = a1``
 
-        2. Reorientation using the 1st harmonic's Euler angles
+        2. Reorientation by the 1st harmonic's frame
         3. Phase shift using the 1st harmonic's phase angle
-        4. Direction correction (sign of y-sine component)
 
         Parameters
         ----------
@@ -965,14 +980,6 @@ class EllipticFourierAnalysis(
             Dn[k] = C_norm[1, 1]
             En[k] = C_norm[2, 0]
             Fn[k] = C_norm[2, 1]
-
-        # 4. Direction correction
-        # If the y-sine coefficient of the 1st harmonic is negative,
-        # negate all sine columns
-        if Dn[1] < 0:
-            Bn = -Bn
-            Dn = -Dn
-            Fn = -Fn
 
         return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale
 
@@ -1175,6 +1182,50 @@ def rotation_matrix_2d(theta):
         [[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]]
     )
     return rot_mat
+
+
+def orient_counterclockwise(X):
+    """Return a 2D outline traced counterclockwise, keeping its first point.
+
+    The direction is read from the signed area of the point list (the shoelace
+    sum over the closed polygon). A clockwise outline is reversed with its first
+    point kept first; ``np.flip`` would move that point to the end and shift a
+    homologous start point. A counterclockwise outline, or one with zero signed
+    area, is returned unchanged. An outline whose last point repeats the first
+    is reversed as a whole, so it stays closed.
+
+    The signed area is the sum over the harmonics of
+    ``pi * n * (a_n d_n - b_n c_n)``; the direction EFA's registration reads
+    is the sign of the first term alone, the determinant of the
+    first-harmonic block. The two agree when the first-harmonic ellipse
+    carries the sign of the area, as it does for most outlines. They can
+    disagree when that ellipse is very thin and higher harmonics carry the
+    area, as for a strip coiled into a spiral, and for a self-intersecting
+    outline, which has no single direction.
+
+    Parameters
+    ----------
+    X : array-like of shape (n_coords, 2)
+        Coordinate values of one outline.
+
+    Returns
+    -------
+    ndarray of shape (n_coords, 2)
+        The outline, traced counterclockwise.
+    """
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or X.shape[1] != 2:
+        raise ValueError(
+            f"orient_counterclockwise takes one 2D outline of shape (n_coords, 2); "
+            f"got shape {X.shape}."
+        )
+    x, y = X[:, 0], X[:, 1]
+    signed_area = 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
+    if signed_area >= 0:
+        return X.copy()
+    if len(X) > 1 and np.array_equal(X[0], X[-1]):
+        return X[::-1].copy()
+    return np.concatenate([X[:1], X[:0:-1]])
 
 
 def rotation_matrix_3d_euler_zxz(alpha: float, beta: float, gamma: float) -> np.ndarray:

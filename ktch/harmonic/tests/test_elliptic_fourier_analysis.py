@@ -12,7 +12,7 @@ from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
 
 from ktch.datasets import load_outline_mosquito_wings
-from ktch.harmonic import EllipticFourierAnalysis
+from ktch.harmonic import EllipticFourierAnalysis, orient_counterclockwise
 from ktch.harmonic._elliptic_fourier_analysis import (
     _compute_ellipse_geometry_3d,
     _ellipse_frame_3d,
@@ -748,6 +748,48 @@ class TestNormalize3d:
         # Last 5 are floats (alpha, beta, gamma, phi, scale)
         for i in range(6, 11):
             assert isinstance(result[i], (float, np.floating))
+
+    def test_reversed_direction_is_kept(self):
+        """t -> -t gives the output turned by h_rev, not the same output.
+
+        Reversing the running direction negates the sine coefficients. The 3D
+        registration keeps the direction, so the two outputs differ by h_rev:
+        t -> -t with a half turn about the major axis (y and z negated).
+        """
+        n_harmonics = 6
+        X_coords, _ = _make_3d_outline(
+            n_harmonics=n_harmonics, rng=np.random.default_rng(7)
+        )
+        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
+        coef = efa.fit_transform([X_coords], t=None)[0]
+        an, bn, cn, dn, en, fn = coef.reshape(6, n_harmonics + 1)
+
+        A, B, C, D, E, F = efa._normalize_3d(an, bn, cn, dn, en, fn)[:6]
+        reversed_out = efa._normalize_3d(an, -bn, cn, -dn, en, -fn)[:6]
+        expected = (A, -B, -C, D, -E, F)
+        for got, exp in zip(reversed_out, expected):
+            np.testing.assert_allclose(got[1:], exp[1:], atol=1e-10)
+        assert D[1] > 0 and reversed_out[3][1] > 0
+
+    def test_segment_keeps_the_direction(self):
+        """t -> -t negates the sine coefficients of a segment-like first harmonic.
+
+        A segment has no second axis whose side could carry the direction, so
+        the direction stays in the signs of the sine coefficients.
+        """
+        rng = np.random.default_rng(8)
+        k = rng.standard_normal((6, 7))
+        k[:, 0] = 0.0
+        k[:, 1] *= 3
+        k[[1, 3, 5], 1] = 0.7 * k[[0, 2, 4], 1]
+        an, bn, cn, dn, en, fn = k
+        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=6, norm=False)
+        out = efa._normalize_3d(an, bn, cn, dn, en, fn, scale_method="semi_major_axis")
+        rev = efa._normalize_3d(
+            an, -bn, cn, -dn, en, -fn, scale_method="semi_major_axis"
+        )
+        for got, exp, sign in zip(rev[:6], out[:6], (1, -1, 1, -1, 1, -1)):
+            np.testing.assert_allclose(got[1:], sign * exp[1:], atol=1e-10)
 
 
 class TestNormMethodParameter:
@@ -2673,6 +2715,73 @@ def test_efa_fit_then_transform_2d_with_t():
     X_t = efa2.fit(X).transform(X, t=t)
 
     assert_array_almost_equal(X_ft, X_t)
+
+
+class TestOrientCounterclockwise:
+    """orient_counterclockwise reverses clockwise outlines, keeping the first point."""
+
+    @staticmethod
+    def _clockwise(X):
+        return np.concatenate([X[:1], X[:0:-1]])
+
+    @staticmethod
+    def _first_harmonic_det(X):
+        coef = EllipticFourierAnalysis(n_harmonics=1, norm=False).fit_transform([X])
+        a, b, c, d = coef[0].reshape(4, 2)[:, 1]
+        return a * d - b * c
+
+    def test_counterclockwise_is_unchanged(self):
+        for X in _load_wings_as_list(n_specimens=5):
+            X = np.asarray(X, dtype=float)
+            np.testing.assert_array_equal(orient_counterclockwise(X), X)
+
+    def test_clockwise_is_reversed_keeping_the_first_point(self):
+        for X in _load_wings_as_list(n_specimens=5):
+            X = np.asarray(X, dtype=float)
+            cw = self._clockwise(X)
+            assert self._first_harmonic_det(cw) < 0
+            out = orient_counterclockwise(cw)
+            np.testing.assert_array_equal(out[0], cw[0])
+            np.testing.assert_array_equal(out, X)
+            assert self._first_harmonic_det(out) > 0
+
+    def test_closed_outline_stays_closed(self):
+        X = np.asarray(_load_wings_as_list(n_specimens=1)[0], dtype=float)
+        closed_cw = np.vstack([X, X[:1]])[::-1]
+        out = orient_counterclockwise(closed_cw)
+        np.testing.assert_array_equal(out[0], out[-1])
+        np.testing.assert_array_equal(out, np.vstack([X, X[:1]]))
+
+    def test_rejects_non_2d_outline(self):
+        with pytest.raises(ValueError, match="2D outline"):
+            orient_counterclockwise(np.zeros((10, 3)))
+
+
+class TestClockwise2dFirstOrder:
+    """first_order reverses a clockwise 2D outline (t -> -t)."""
+
+    def test_reversed_tracing_gives_the_same_coefficients(self):
+        # A closed point list reversed with its first point kept is the same
+        # outline traced the other way round, with the same start point.
+        # The offsets (column 0 of each axis) are a weighted mean of the
+        # points that depends on the tracing order; compare the harmonics.
+        efa = EllipticFourierAnalysis(n_harmonics=8, registration="first_order")
+        harmonics = np.ones(4 * 9, dtype=bool)
+        harmonics[::9] = False
+        for X in _load_wings_as_list(n_specimens=5):
+            X = np.asarray(X, dtype=float)
+            closed = np.vstack([X, X[:1]])
+            ccw = efa.fit_transform([closed])[0][harmonics]
+            cw = efa.fit_transform([closed[::-1]])[0][harmonics]
+            np.testing.assert_allclose(cw, ccw, atol=1e-8)
+
+    def test_registered_first_harmonic_is_counterclockwise(self):
+        efa = EllipticFourierAnalysis(n_harmonics=8, registration="first_order")
+        X = np.asarray(_load_wings_as_list(n_specimens=1)[0], dtype=float)
+        coef = efa.fit_transform([X[::-1]])[0].reshape(4, 9)
+        a1, b1, c1, d1 = coef[:, 1]
+        assert d1 > 0 and a1 > 0
+        assert abs(b1) < 1e-12 and abs(c1) < 1e-12
 
 
 class TestParameterT:
