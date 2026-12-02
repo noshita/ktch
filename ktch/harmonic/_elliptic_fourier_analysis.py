@@ -44,12 +44,15 @@ from ._registration import (
     moment_register,
     negligible_size,
     node_chunks,
+    parameter_scores,
+    residual_patterns,
     resolve_sign_method,
     running_direction,
     shape_choice,
     shift_score,
     sign_route,
     validate_flip,
+    validate_reversal,
     validate_sign_axes,
     validate_sign_method,
     validate_values,
@@ -118,11 +121,12 @@ class EllipticFourierAnalysis(
         - ``True`` moves the start point (phase) to an end of the 1st-harmonic
           ellipse's major axis. A 2D outline whose 1st-harmonic ellipse runs
           clockwise is reversed (``t -> -t``) so that the same shape digitized
-          in either direction gives the same coefficients (see
-          :func:`orient_counterclockwise` for how this compares with the
-          outline's signed area). The offsets (index 0, the position) are the
-          exception: they are a weighted mean of the points, and the weights
-          depend on the direction. The running direction of a 3D curve is kept.
+          in either direction gives the same coefficients (unless
+          ``reversal="never"``; see :func:`orient_counterclockwise` for how
+          this compares with the outline's signed area). The offsets (index 0,
+          the position) are the exception: they are a weighted mean of the
+          points, and the weights depend on the direction. The running
+          direction of a 3D curve is kept unless ``reversal="align"``.
         - ``False`` keeps the parameterization of the input, its start point
           and running direction included, and rotates the codomain by the
           polar factor of the unnormalized 1st-harmonic block
@@ -135,12 +139,38 @@ class EllipticFourierAnalysis(
           A 2D call whose outlines run in both directions warns once; orient
           them with :func:`orient_counterclockwise`. ``return_transform`` is
           not yet implemented with ``False``.
+    reversal : {"auto", "never", "align"}, default="auto"
+        Whether ``"first_order"`` may reverse the parameterization
+        (``t -> -t``), which turns the curve over: the running direction
+        decides which side of the curve faces the viewer. The value
+        constrains the candidates that ``sign_method`` chooses from.
+
+        - ``"auto"``: in 2D, ``align_parameter=True`` reverses a clockwise
+          outline (the plane of the coordinates decides the side) and
+          ``align_parameter=False`` keeps it. In 3D the running direction of
+          the input is kept.
+        - ``"never"``: the rule never reverses. A clockwise 2D outline keeps
+          its 1st-harmonic block ``diag(a, -b)``, which
+          :func:`canonical_form_report` reads as canonical with
+          ``direction`` -1, and a 2D call whose outlines run in both
+          directions warns once. An explicit ``flip`` is applied as given.
+        - ``"align"``: in 2D, a clockwise outline is reversed. In 3D the
+          candidates include the two that turn the curve over, and
+          ``sign_method`` decides the side: ``"shape"`` by the skewness of
+          the curve, the normal axis included, ``"codomain"`` by the pose,
+          and ``"parameter"`` keeps the input's running direction.
+
+        In 3D the default keeps the side that the input's running direction
+        gives; where that direction is arbitrary, trace the curves alike or
+        pass ``"align"``. ``"align"`` with ``align_parameter=False``, and a
+        value other than ``"auto"`` with ``"moment"``, raise ``ValueError``.
     sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the 1st harmonic cannot tell apart (the residual
         group: in 2D the half turn, codomain ``-I`` with the start point
         moved by half a period; in 3D the half turn about the normal, which
-        keeps the running direction).
+        keeps the running direction, and with ``reversal="align"`` the two
+        elements that turn the curve over).
 
         - ``"parameter"``: the candidate that moves the start point least,
           then ``"codomain"``. With ``"moment"``, the signs whose codomain
@@ -157,11 +187,11 @@ class EllipticFourierAnalysis(
           the fitted harmonics. The axis is the one of largest ``|gamma|``
           among those the candidates change: in 3D, x or y (the side of the
           curve's plane that faces +z follows the running direction and is
-          kept). An axis whose ``|gamma|`` is at most 1e-9 decides nothing; cross
-          moments of order 2 to 4 decide what the skewness leaves open, then
-          ``"codomain"``. The choice depends on neither the start point nor
-          the pose, and suits outlines whose start points are not
-          homologous.
+          kept, unless ``reversal="align"``). An axis whose ``|gamma|`` is at
+          most 1e-9 decides nothing; cross moments of order 2 to 4 decide what
+          the skewness leaves open, then ``"codomain"``. The choice depends on
+          neither the start point nor the pose, and suits outlines whose start
+          points are not homologous.
         - ``"auto"``: ``"parameter"`` for ``"first_order"``, ``"shape"``
           for ``"moment"``.
 
@@ -189,10 +219,10 @@ class EllipticFourierAnalysis(
         axes are the registered ones (x along the major axis of the 1st
         harmonic ellipse) for ``"first_order"``, and the principal axes in
         descending variance for ``"moment"``. For ``"first_order"`` in 3D,
-        axis 2 (the normal of the ellipse's plane) raises ``ValueError``: the
-        side that faces +z follows the running direction. With the other
-        values of ``sign_method`` it has no effect (its value is still
-        checked).
+        axis 2 (the normal of the ellipse's plane) raises ``ValueError``
+        unless ``reversal="align"``: the side that faces +z otherwise follows
+        the running direction. With the other values of ``sign_method`` it
+        has no effect (its value is still checked).
     flip : sequence of int or None, default=None
         An element of the residual group applied to the registration that
         ``sign_method`` chose, named by the signs it puts on the codomain axes
@@ -352,6 +382,7 @@ class EllipticFourierAnalysis(
         norm_method: str | None = None,
         return_orientation_scale: bool = False,
         *,
+        reversal: str = "auto",
         sign_method: str = "auto",
         sign_axes=None,
         flip=None,
@@ -362,6 +393,7 @@ class EllipticFourierAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.reversal = reversal
         self.sign_method = sign_method
         self.sign_axes = sign_axes
         self.flip = flip
@@ -455,6 +487,7 @@ class EllipticFourierAnalysis(
             sign_method=self.sign_method,
             sign_axes=self.sign_axes,
             flip=self.flip,
+            reversal=self.reversal,
             n_dim=self.n_dim,
         )
         if method is None:
@@ -477,11 +510,15 @@ class EllipticFourierAnalysis(
                 "interface)."
             )
         validate_sign_axes(
-            self.sign_axes, method, n_dim=self.n_dim, normal_axis_kept=self.n_dim == 3
+            self.sign_axes,
+            method,
+            n_dim=self.n_dim,
+            normal_axis_kept=self.n_dim == 3 and self.reversal != "align",
         )
         validate_flip(
             self.flip, method, n_dim=self.n_dim, align_parameter=self.align_parameter
         )
+        validate_reversal(self.reversal, method, align_parameter=self.align_parameter)
         allowed = self._SCALE_METHODS_BY_REGISTRATION[method]
         if scale_method not in allowed:
             raise ValueError(
@@ -623,9 +660,18 @@ class EllipticFourierAnalysis(
         X_transformed = np.stack([coef for coef, _ in results])
         records = [record for _, record in results]
 
-        if method == "first_order" and n_dim == 2 and not self.align_parameter:
+        if (
+            method == "first_order"
+            and n_dim == 2
+            and (not self.align_parameter or self.reversal == "never")
+        ):
             warn_mixed_directions(
                 records,
+                setting=(
+                    "align_parameter=False"
+                    if not self.align_parameter
+                    else "reversal='never'"
+                ),
                 remedy=(
                     "Mirror the specimens that are mirror images, then orient "
                     "the outlines with orient_counterclockwise, which agrees "
@@ -793,7 +839,10 @@ class EllipticFourierAnalysis(
             self.flip, method, n_dim=n_dim, align_parameter=self.align_parameter
         )
         sign_axes = validate_sign_axes(
-            self.sign_axes, method, n_dim=n_dim, normal_axis_kept=n_dim == 3
+            self.sign_axes,
+            method,
+            n_dim=n_dim,
+            normal_axis_kept=n_dim == 3 and self.reversal != "align",
         )
 
         if method == "moment":
@@ -853,8 +902,8 @@ class EllipticFourierAnalysis(
             # A clockwise outline (negative registered first-order y-sine) is
             # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
             # the same shape traced the other way round gives the same
-            # coefficients.
-            if dn[1] < 0:
+            # coefficients. reversal="never" keeps it.
+            if dn[1] < 0 and self.reversal != "never":
                 bn = -bn
                 dn = -dn
             rows = [an, bn, cn, dn]
@@ -884,6 +933,7 @@ class EllipticFourierAnalysis(
                 sign_method=sign_method,
                 flip=flip,
                 sign_axes=sign_axes,
+                reversal=self.reversal == "align",
             )
             rows = [an, bn, cn, dn, en, fn]
             extras = [alpha, beta, gamma, phi, s]
@@ -1149,6 +1199,7 @@ class EllipticFourierAnalysis(
         flip=None,
         sign_axes=None,
         sign_tol=_SIGN_TOL,
+        reversal=False,
     ):
         """Normalize 3D EFA coefficients.
 
@@ -1156,9 +1207,10 @@ class EllipticFourierAnalysis(
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
         ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
         ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
-        major axis, keeping
-        the running direction, and ``flip`` (validated signs or ``None``)
-        applies its element after it (see the class docstring).
+        major axis, keeping the running direction unless ``reversal`` also
+        offers the two elements that turn the curve over, and ``flip``
+        (validated signs or ``None``) applies its element after it (see the
+        class docstring).
 
         Applies the 3-step normalization algorithm:
         1. Rescaling by a scale factor determined by ``scale_method``
@@ -1282,34 +1334,34 @@ class EllipticFourierAnalysis(
                 Fn[k] = C_norm[2, 1]
             return An, Bn, Cn, Dn, En, Fn
 
-        # The residual group of degree 1 that keeps the running direction: the
-        # identity and the half turn about the normal (start point moved by
-        # pi), which takes the other end of the major axis.
-        half_turn = np.diag([-1.0, -1.0, 1.0])
+        # The residual group of degree 1: the identity and the half turn about
+        # the normal (start point moved by pi), which takes the other end of
+        # the major axis, and with ``reversal`` the two that turn the curve
+        # over (the parameter reversed).
+        patterns = residual_patterns(3, reversal=reversal)
         scores = {
-            "parameter": [shift_score(phi1), shift_score(phi1 + np.pi)],
-            "codomain": [np.trace(Omega1), np.trace(Omega1 @ half_turn)],
+            "parameter": parameter_scores(phi1, patterns),
+            "codomain": [np.trace(Omega1 @ np.diag(g)) for g in patterns],
         }
         if sign_method == "shape":
             An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
             mat = np.array([np.append(An, Bn), np.append(Cn, Dn), np.append(En, Fn)])
             scores["shape"] = shape_choice(
                 lambda refine: _efa_shape_chunks(mat, refine),
-                [[1.0, 1.0, 1.0], [-1.0, -1.0, 1.0]],
+                patterns,
                 tol=sign_tol,
                 axes=sign_axes,
             )
         choice = choose_candidate(scores, sign_route(sign_method))
-        if choice.index == 1:
-            Omega1 = Omega1 @ half_turn
-            phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
-            alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
-        reverse = False
+        # The element with codomain signs S, the choice's and then ``flip``'s:
+        # Omega1 -> Omega1 S, the start point moved by pi, and the parameter
+        # reversed.
+        element = patterns[choice.index]
         if flip is not None:
-            # The element with codomain signs ``flip``: Omega1 -> Omega1 S,
-            # the start point moved by pi, and the parameter reversed.
-            shift, reverse = flip_parts(flip)
-            Omega1 = Omega1 @ np.diag(flip)
+            element = element * np.asarray(flip, dtype=float)
+        shift, reverse = flip_parts(element)
+        if choice.index or flip is not None:
+            Omega1 = Omega1 @ np.diag(element)
             if shift:
                 phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
             alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)

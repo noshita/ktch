@@ -44,10 +44,11 @@ from ._registration import (
     moment_register,
     negligible_size,
     node_chunks,
+    parameter_scores,
+    residual_patterns,
     resolve_sign_method,
     running_direction,
     shape_choice,
-    shift_score,
     sign_route,
     validate_flip,
     validate_registration,
@@ -97,46 +98,71 @@ class DiskHarmonicAnalysis(
         Whether ``"first_order"`` aligns the parameter domain (the disk phase
         and, in 2D, the direction of the disk) as well as the codomain.
         ``True`` rotates the disk to the first-order ellipse's major axis and,
-        in 2D, reverses a clockwise disk (``theta -> -theta``). ``False``
-        keeps the disk parameterization of the input, its direction included,
-        and rotates the codomain by the polar factor of the unnormalized
-        first-order block ``M1 = [a_1^1 | a_1^{-1}]``, the rotation nearest to
-        it (of ``M1 diag(1, -1)`` for a clockwise 2D disk): the
-        registered ``M1`` is symmetric positive definite (times
-        ``diag(1, -1)`` for a clockwise 2D disk), and in 3D its two columns
-        lie in the xy plane. A first-order ellipse that is a segment
-        (semi-axis ratio at most 1e-12) raises ``ValueError``. A 2D call whose
-        disks run in both directions warns once.
+        in 2D, reverses a clockwise disk (``theta -> -theta``; not with
+        ``reversal="never"``). ``False`` keeps the disk parameterization of
+        the input, its direction included, and rotates the codomain by the
+        polar factor of the unnormalized first-order block ``M1 = [a_1^1 |
+        a_1^{-1}]``, the rotation nearest to it (of ``M1 diag(1, -1)`` for a
+        clockwise 2D disk): the registered ``M1`` is symmetric positive
+        definite (times ``diag(1, -1)`` for a clockwise 2D disk), and in 3D
+        its two columns lie in the xy plane. A first-order ellipse that is a
+        segment (semi-axis ratio at most 1e-12) raises ``ValueError``. A 2D
+        call whose disks run in both directions warns once.
+    reversal : {"auto", "never", "align"}, default="auto"
+        Whether ``"first_order"`` may reverse the disk parameterization
+        (``theta -> -theta``), which turns the surface over: the disk's
+        orientation decides which side of the surface faces the viewer. The
+        value constrains the candidates that ``sign_method`` chooses from.
+
+        - ``"auto"``: in 2D, ``align_parameter=True`` reverses a clockwise
+          disk (the plane of the coordinates decides the side) and
+          ``align_parameter=False`` keeps it. In 3D the orientation of the
+          input's disk is kept.
+        - ``"never"``: the rule never reverses. A clockwise 2D disk keeps its
+          first-order block ``diag(a, -b)``, which
+          :func:`canonical_form_report` reads as canonical with
+          ``direction`` -1, and a 2D call whose disks run in both directions
+          warns once. An explicit ``flip`` is applied as given.
+        - ``"align"``: in 2D, a clockwise disk is reversed. In 3D the
+          candidates include the two that turn the surface over, and
+          ``sign_method`` decides the side: ``"shape"`` by the skewness of
+          the surface, the normal axis included, ``"codomain"`` by the pose,
+          and ``"parameter"`` keeps the orientation of the input's disk.
+
+        In 3D the default keeps the side that the input's disk gives; where
+        that orientation is arbitrary, orient the disks alike or pass
+        ``"align"``. ``"align"`` with ``align_parameter=False``, and a value
+        other than ``"auto"`` with ``"moment"``, raise ``ValueError``.
     sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the first-order modes cannot tell apart (the
         residual group: in 2D the half turn, codomain ``-I`` with the disk
         turned by pi; in 3D the half turn about the normal, which keeps the
-        disk's orientation). ``"parameter"``: the candidate that turns the
-        disk least, then ``"codomain"``. ``"codomain"``: the candidate whose
-        codomain rotation is nearest the identity (nearest the input's pose).
-        ``"shape"``: the candidate that makes the surface's skewness
+        disk's orientation, and with ``reversal="align"`` the two elements
+        that turn the surface over). ``"parameter"``: the candidate that turns
+        the disk least, then ``"codomain"``. ``"codomain"``: the candidate
+        whose codomain rotation is nearest the identity (nearest the input's
+        pose). ``"shape"``: the candidate that makes the surface's skewness
         ``gamma_i = m3_i / m2_i**1.5`` positive along a registered axis, with
         the moments taken over the area of the smooth surface of the fitted
         modes; the axis is the one of largest ``|gamma|`` among those the
         candidates change (in 3D, x or y: the side of the surface that faces
-        +z follows the disk's orientation and is kept). An axis whose
-        ``|gamma|`` is at most 1e-9 decides nothing; cross moments of order 2
-        to 4 decide what the skewness leaves open, then ``"codomain"``. It
-        depends on neither the disk origin nor the pose. ``"auto"``:
-        ``"parameter"`` for ``"first_order"``, ``"shape"`` for ``"moment"``.
-        Candidates still tied keep
-        the current choice (for ``"moment"``, each axis with its
-        largest-magnitude component positive). With ``"moment"``,
-        ``"shape"`` reads the surface along the principal axes and, in 3D,
-        decides the two axes of largest ``|gamma|``, and ``"parameter"`` takes
-        the signs whose codomain rotation is nearest the one
-        ``align_parameter=False`` applies (the rotation nearest the
-        first-order modes). The output is then as near as ``"moment"``
-        allows to the frame the input's parameterization carries. A clockwise
-        2D disk is decided too, and keeps its orientation. With
-        ``align_parameter=False`` nothing is chosen, and values other than
-        ``"auto"`` raise ``ValueError``.
+        +z follows the disk's orientation and is kept, unless
+        ``reversal="align"``). An axis whose ``|gamma|`` is at most 1e-9
+        decides nothing; cross moments of order 2 to 4 decide what the skewness
+        leaves open, then ``"codomain"``. It depends on neither the disk origin nor
+        the pose. ``"auto"``: ``"parameter"`` for ``"first_order"``,
+        ``"shape"`` for ``"moment"``. Candidates still tied keep the current
+        choice (for ``"moment"``, each axis with its largest-magnitude
+        component positive). With ``"moment"``, ``"shape"`` reads the surface
+        along the principal axes and, in 3D, decides the two axes of largest
+        ``|gamma|``, and ``"parameter"`` takes the signs whose codomain
+        rotation is nearest the one ``align_parameter=False`` applies (the
+        rotation nearest the first-order modes). The output is then as near
+        as ``"moment"`` allows to the frame the input's parameterization
+        carries. A clockwise 2D disk is decided too, and keeps its
+        orientation. With ``align_parameter=False`` nothing is chosen, and
+        values other than ``"auto"`` raise ``ValueError``.
         ``"shape"`` integrates on a grid of 16 times the smallest node
         counts and takes the change of its statistics from the grid of 8
         times as their numerical floor. A surface whose statistics are within
@@ -155,10 +181,10 @@ class DiskHarmonicAnalysis(
         axes are the registered ones (x along the major axis of the
         first-order ellipse) for ``"first_order"``, and the principal axes in
         descending variance for ``"moment"``. For ``"first_order"`` in 3D,
-        axis 2 (the normal of the ellipse's plane) raises ``ValueError``: the
-        side that faces +z follows the disk's orientation. With the other
-        values of ``sign_method`` it has no effect (its value is still
-        checked).
+        axis 2 (the normal of the ellipse's plane) raises ``ValueError``
+        unless ``reversal="align"``: the side that faces +z otherwise follows
+        the disk's orientation. With the other values of ``sign_method`` it
+        has no effect (its value is still checked).
     flip : sequence of int or None, default=None
         An element of the residual group applied to the registration that
         ``sign_method`` chose, named by the signs it puts on the codomain axes
@@ -256,6 +282,7 @@ class DiskHarmonicAnalysis(
         n_jobs=None,
         verbose=0,
         *,
+        reversal="auto",
         sign_method="auto",
         sign_axes=None,
         flip=None,
@@ -266,6 +293,7 @@ class DiskHarmonicAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.reversal = reversal
         self.sign_method = sign_method
         self.sign_axes = sign_axes
         self.flip = flip
@@ -299,7 +327,9 @@ class DiskHarmonicAnalysis(
             sign_axes=self.sign_axes,
             align_parameter=self.align_parameter,
             flip=self.flip,
-            normal_axis_kept=self.n_dim == 3,
+            normal_axis_kept=self.n_dim == 3 and self.reversal != "align",
+            reversal=self.reversal,
+            allow_reversal=True,
         )
 
     def _register(self, coef_flat):
@@ -405,37 +435,41 @@ class DiskHarmonicAnalysis(
                     out[:, _idx(n, -mm)] = c_norm[:, 1]
             return out
 
-        # The residual group of the first-order modes that keeps the disk's
-        # orientation: the identity and the half turn (codomain -I in 2D, the
-        # half turn about the normal in 3D, with the disk turned by pi), which
-        # takes the other end of the major axis.
-        half_turn = -np.eye(2) if n_dim == 2 else np.diag([-1.0, -1.0, 1.0])
+        # The residual group of the first-order modes: the identity and the
+        # half turn (codomain -I in 2D, the half turn about the normal in 3D,
+        # with the disk turned by pi), which takes the other end of the major
+        # axis, and in 3D with reversal="align" the two that turn the surface
+        # over (the disk reversed).
+        patterns = residual_patterns(n_dim, reversal=self.reversal == "align")
         scores = {
-            "parameter": [shift_score(theta0), shift_score(theta0 + np.pi)],
-            "codomain": [np.trace(omega_inv), np.trace(half_turn @ omega_inv)],
+            "parameter": parameter_scores(theta0, patterns),
+            "codomain": [np.trace(np.diag(g) @ omega_inv) for g in patterns],
         }
         sign_method = resolve_sign_method("first_order", self.sign_method)
         if sign_method == "shape":
             first = _apply(omega_inv, theta0)
             scores["shape"] = shape_choice(
                 lambda refine: _dha_shape_chunks(first, refine),
-                [np.ones(n_dim), np.diag(half_turn)],
+                patterns,
                 tol=_SIGN_TOL,
                 axes=validate_sign_axes(
-                    self.sign_axes, "first_order", n_dim=n_dim, normal_axis_kept=True
+                    self.sign_axes,
+                    "first_order",
+                    n_dim=n_dim,
+                    normal_axis_kept=self.reversal != "align",
                 ),
             )
         choice = choose_candidate(scores, sign_route(sign_method))
-        if choice.index == 1:
-            omega_inv = half_turn @ omega_inv
-            theta0 = theta0 + np.pi
-        # The explicit element: codomain signs, the disk turned by pi, and the
-        # disk reversed (theta -> -theta).
-        reverse = False
+        # The element, the choice's and then the explicit one's: codomain
+        # signs, the disk turned by pi, and the disk reversed (theta ->
+        # -theta).
+        element = patterns[choice.index]
         flip = validate_flip(self.flip, "first_order", n_dim=n_dim)
         if flip is not None:
-            shift, reverse = flip_parts(flip)
-            omega_inv = np.diag(flip) @ omega_inv
+            element = element * np.asarray(flip, dtype=float)
+        shift, reverse = flip_parts(element)
+        if choice.index or flip is not None:
+            omega_inv = np.diag(element) @ omega_inv
             if shift:
                 theta0 = theta0 + np.pi
 
@@ -451,11 +485,11 @@ class DiskHarmonicAnalysis(
 
         # Direction correction (2D only): canonicalize the disk traversal
         # direction by the sign of the registered first-order sine
-        # (y-component). In 3D that sign is never negative when the frame's
-        # second axis is the semi-minor axis vector, and only rounding when a
-        # segment-like first order completes that axis from a coordinate
-        # axis; the disk orientation is kept.
-        if n_dim == 2 and out[1, _idx(1, -1)] < 0:
+        # (y-component), unless reversal="never". In 3D that sign is never
+        # negative when the frame's second axis is the semi-minor axis vector,
+        # and only rounding when a segment-like first order completes that
+        # axis from a coordinate axis; the disk orientation is kept.
+        if n_dim == 2 and out[1, _idx(1, -1)] < 0 and self.reversal != "never":
             for n in range(1, n_max + 1):
                 for mm in range(1, n + 1):
                     out[:, _idx(n, -mm)] *= -1
@@ -607,9 +641,18 @@ class DiskHarmonicAnalysis(
         records = [record for _, record in results]
         method = self._resolve_method()
 
-        if n_dim == 2 and method == "first_order" and not self.align_parameter:
+        if (
+            n_dim == 2
+            and method == "first_order"
+            and (not self.align_parameter or self.reversal == "never")
+        ):
             warn_mixed_directions(
                 records,
+                setting=(
+                    "align_parameter=False"
+                    if not self.align_parameter
+                    else "reversal='never'"
+                ),
                 remedy=(
                     "Mirror the specimens that are mirror images, then reverse "
                     "the clockwise disk parameterizations (theta -> -theta)."

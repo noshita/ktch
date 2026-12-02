@@ -332,7 +332,9 @@ class TestWarnMixedDirections:
     def test_mixed_warns_once_with_counts(self):
         records = [SampleRecord(1), SampleRecord(-1), SampleRecord(1)]
         with pytest.warns(UserWarning, match="2 counter-clockwise, 1 clockwise") as w:
-            warn_mixed_directions(records, remedy="Orient them.")
+            warn_mixed_directions(
+                records, setting="align_parameter=False", remedy="Orient them."
+            )
         assert len(w) == 1
         assert "Orient them." in str(w[0].message)
         assert w[0].filename == __file__
@@ -341,4 +343,8 @@ class TestWarnMixedDirections:
     def test_one_direction_is_quiet(self, directions):
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
-            warn_mixed_directions([SampleRecord(d) for d in directions], remedy="")
+            warn_mixed_directions(
+                [SampleRecord(d) for d in directions],
+                setting="align_parameter=False",
+                remedy="",
+            )

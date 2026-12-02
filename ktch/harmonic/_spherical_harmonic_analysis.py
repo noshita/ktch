@@ -121,6 +121,13 @@ class SphericalHarmonicAnalysis(
         as the codomain. ``False`` rotates the codomain only and keeps the
         parameterization as given; see
         :class:`SphericalHarmonicRegistration` for when that is appropriate.
+    reversal : {"auto"}, default="auto"
+        Whether ``"first_order"`` may reverse the parameterization. The
+        input decides it: registration reflects the parameter sphere exactly
+        when the degree-1 block is left-handed (see ``sign_method``), and
+        otherwise turns it by a rotation. Only ``"auto"`` is accepted, and
+        other values raise ``ValueError`` (``EllipticFourierAnalysis`` and
+        ``DiskHarmonicAnalysis`` take ``"never"`` and ``"align"`` too).
     sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the degree-1 ellipsoid cannot tell apart (the
@@ -252,6 +259,7 @@ class SphericalHarmonicAnalysis(
         n_jobs=None,
         verbose=0,
         *,
+        reversal="auto",
         sign_method="auto",
         sign_axes=None,
         flip=None,
@@ -262,6 +270,7 @@ class SphericalHarmonicAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.reversal = reversal
         self.sign_method = sign_method
         self.sign_axes = sign_axes
         self.flip = flip
@@ -297,6 +306,7 @@ class SphericalHarmonicAnalysis(
             align_parameter=self.align_parameter,
             flip=self.flip,
             allow_flip_index=True,
+            reversal=self.reversal,
         )
         if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
             raise ValueError(
@@ -647,6 +657,13 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         ``"coupled"`` when it was not. For coefficients read from a file, the
         file's rounding shows in ``d_s``: pass a tolerance above it, or read
         ``d_s``. Ignored by ``"moment"``.
+    reversal : {"auto"}, default="auto"
+        Whether ``"first_order"`` may reverse the parameterization. The
+        input decides it: registration reflects the parameter sphere exactly
+        when the degree-1 block is left-handed (see ``sign_method``), and
+        otherwise turns it by a rotation. Only ``"auto"`` is accepted, and
+        other values raise ``ValueError`` (``EllipticFourierAnalysis`` and
+        ``DiskHarmonicAnalysis`` take ``"never"`` and ``"align"`` too).
     sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the degree-1 ellipsoid cannot tell apart (the
@@ -793,6 +810,7 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             align_parameter=self.align_parameter,
             flip=self.flip,
             allow_flip_index=True,
+            reversal=self.reversal,
         )
         if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
             raise ValueError(

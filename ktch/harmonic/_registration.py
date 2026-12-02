@@ -46,6 +46,9 @@ _DEGREE1_RATIO_TOL = 1e-12
 # (sign_method).
 _SIGN_METHODS = ("auto", "parameter", "codomain", "shape")
 
+# Values of reversal: whether first_order may reverse the parameterization.
+_REVERSALS = ("auto", "never", "align")
+
 # Score difference within which two candidates of the residual group tie
 # under a rule; the next anchor of the route then decides between them.
 _TIE_TOL = 1e-10
@@ -210,6 +213,8 @@ def validate_registration(
     flip=None,
     allow_flip_index=False,
     normal_axis_kept=False,
+    reversal="auto",
+    allow_reversal=False,
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
 
@@ -249,6 +254,11 @@ def validate_registration(
     normal_axis_kept : bool, default=False
         Whether the ``first_order`` candidates keep the sign of axis 2, the
         normal of a planar first-order ellipse (EFA and DHA in 3D).
+    reversal : str, default="auto"
+        Whether ``first_order`` may reverse the parameterization; see
+        :func:`validate_reversal`.
+    allow_reversal : bool, default=False
+        Whether this estimator's ``first_order`` can reverse it.
 
     Raises
     ------
@@ -274,6 +284,7 @@ def validate_registration(
         sign_method=sign_method,
         sign_axes=sign_axes,
         flip=flip,
+        reversal=reversal,
         n_dim=n_dim,
         allow_flip_index=allow_flip_index,
     )
@@ -290,6 +301,9 @@ def validate_registration(
         n_dim=n_dim,
         allow_index=allow_flip_index,
         align_parameter=align_parameter,
+    )
+    validate_reversal(
+        reversal, method, align_parameter=align_parameter, allow=allow_reversal
     )
     if method == "first_order" and not allow_first_order:
         raise NotImplementedError(
@@ -343,6 +357,7 @@ def validate_values(
     sign_method,
     sign_axes=None,
     flip=None,
+    reversal="auto",
     n_dim=None,
     allow_flip_index=False,
 ):
@@ -357,6 +372,8 @@ def validate_values(
         raise ValueError(
             f"sign_method must be one of {_SIGN_METHODS}, got {sign_method!r}"
         )
+    if reversal not in _REVERSALS:
+        raise ValueError(f"reversal must be one of {_REVERSALS}, got {reversal!r}")
     if sign_axes is not None:
         # An order is the meaning of the argument: a set has none.
         if isinstance(sign_axes, (set, frozenset)) or np.ndim(sign_axes) != 1:
@@ -532,6 +549,83 @@ def flip_parts(signs):
     reverse : bool
     """
     return bool(signs[0] < 0), bool(signs[0] != signs[1])
+
+
+def residual_patterns(n_dim, *, reversal=False):
+    """Codomain signs of the candidates of a curve's or a disk's first order.
+
+    The identity and the half turn (``-I`` in 2D, the half turn about the
+    normal in 3D), which keep the direction of the parameterization; in 3D
+    with ``reversal``, also the two that turn the shape over and reverse the
+    parameterization. :func:`flip_parts` gives the parameter half of each.
+    """
+    if n_dim == 2:
+        return [np.array([1.0, 1.0]), np.array([-1.0, -1.0])]
+    patterns = [np.array([1.0, 1.0, 1.0]), np.array([-1.0, -1.0, 1.0])]
+    if reversal:
+        patterns += [np.array([1.0, -1.0, -1.0]), np.array([-1.0, 1.0, -1.0])]
+    return patterns
+
+
+def parameter_scores(shift, patterns):
+    """The ``"parameter"`` scores of curve or disk candidates ``patterns``.
+
+    ``shift`` is the start point (disk angle) of the first candidate. A
+    candidate that moves it by pi scores :func:`shift_score` of the moved
+    angle. One that reverses the parameterization scores ``-inf``: it is
+    farther from the input's parameterization than any shift, and the rule
+    keeps the input's direction.
+    """
+    scores = []
+    for signs in patterns:
+        moves, reverses = flip_parts(signs)
+        scores.append(-math.inf if reverses else shift_score(shift + math.pi * moves))
+    return scores
+
+
+def validate_reversal(reversal, method, *, align_parameter=True, allow=True):
+    """Validate ``reversal`` for a resolved registration ``method``.
+
+    Parameters
+    ----------
+    reversal : {"auto", "never", "align"}
+        Whether ``first_order`` may reverse the parameterization.
+    method : str or None
+        The resolved registration method.
+    align_parameter : bool, default=True
+        Whether ``first_order`` aligns the parameter domain.
+    allow : bool, default=True
+        Whether the estimator's ``first_order`` can reverse its
+        parameterization (curves and disks; not the sphere).
+
+    Raises
+    ------
+    ValueError
+        For an unknown value; for a value other than ``"auto"`` with
+        ``moment`` or where ``allow`` is false; for ``"align"`` with
+        ``align_parameter=False``.
+    """
+    if reversal not in _REVERSALS:
+        raise ValueError(f"reversal must be one of {_REVERSALS}, got {reversal!r}")
+    if reversal == "auto" or method is None:
+        return
+    if method == "moment":
+        raise ValueError(
+            "registration='moment' keeps the parameterization of the input and "
+            "takes reversal='auto' only."
+        )
+    if not allow:
+        raise ValueError(
+            "This registration reflects the parameter sphere exactly when the "
+            "degree-1 block is left-handed, as the input decides. It takes "
+            "reversal='auto' only."
+        )
+    if reversal == "align" and not align_parameter:
+        raise ValueError(
+            "reversal='align' requires align_parameter=True: "
+            "align_parameter=False keeps the parameterization of the input, its "
+            "direction included."
+        )
 
 
 def resolve_sign_method(method, sign_method):
@@ -1233,7 +1327,7 @@ def first_order_polar_frame(m1, *, size_tol, user=None, remedy=None):
     return np.vstack([q[:, 0], q[:, 1], np.cross(q[:, 0], q[:, 1])]), sigma
 
 
-def warn_mixed_directions(records, *, remedy):
+def warn_mixed_directions(records, *, setting, remedy):
     """Warn once when the 2D samples of one call run in both directions.
 
     A setting that keeps the running direction of the input relies on the
@@ -1246,6 +1340,9 @@ def warn_mixed_directions(records, *, remedy):
     ----------
     records : iterable of SampleRecord
         Records of the samples of one call.
+    setting : str
+        The setting that keeps the running direction, as the warning names
+        it (``"align_parameter=False"`` or ``"reversal='never'"``).
     remedy : str
         Sentence that says how to orient the inputs of this estimator.
     """
@@ -1255,7 +1352,7 @@ def warn_mixed_directions(records, *, remedy):
     if n_ccw and n_cw:
         warnings.warn(
             f"The samples run in both directions ({n_ccw} counter-clockwise, "
-            f"{n_cw} clockwise), and align_parameter=False keeps the "
+            f"{n_cw} clockwise), and {setting} keeps the "
             "running direction of each input: the same shape traced the "
             "other way round has the signs of its sine coefficients "
             "reversed. Mixed directions come from inconsistent digitization "
@@ -1521,6 +1618,9 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         Whether ``first_order`` aligns the parameter domain as well as the
         codomain. ``False`` aligns the codomain only and keeps the
         parameterization as given.
+    reversal : str, default="auto"
+        Whether ``first_order`` may reverse the parameterization; concrete
+        registrations state the values they accept.
     sign_method : str, default="auto"
         How the element of the residual group is chosen; concrete
         registrations state the values they accept.
@@ -1556,6 +1656,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         n_jobs=None,
         verbose=0,
         *,
+        reversal="auto",
         sign_method="auto",
         sign_axes=None,
         flip=None,
@@ -1565,6 +1666,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.reversal = reversal
         self.sign_method = sign_method
         self.sign_axes = sign_axes
         self.flip = flip

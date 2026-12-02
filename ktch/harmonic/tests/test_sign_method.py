@@ -700,7 +700,7 @@ class TestValidation:
 
         make, _ = _ESTIMATORS[name]
         parameters = inspect.signature(type(make())).parameters
-        for name in ("sign_method", "sign_axes", "flip"):
+        for name in ("reversal", "sign_method", "sign_axes", "flip"):
             assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
 
     @pytest.mark.parametrize("name", list(_ESTIMATORS))
