@@ -33,10 +33,14 @@ from sklearn.utils.parallel import Parallel, delayed
 from ._elliptic_fourier_analysis import _zero_area_message, rotation_matrix_2d
 from ._registration import (
     _DEGREE1_RATIO_TOL,
+    SampleRecord,
     call_for_sample,
+    first_order_polar_frame,
     moment_register,
     negligible_size,
+    running_direction,
     validate_registration,
+    warn_mixed_directions,
 )
 
 
@@ -77,9 +81,19 @@ class DiskHarmonicAnalysis(
         ``"ellipse_area"`` raises ``ValueError`` for a sample whose
         first-order ellipse is a segment, which has no area.
     align_parameter : bool, default=True
-        Parameter-domain (disk phase) alignment. ``"first_order"`` always
-        applies it; ``align_parameter=False`` is not yet implemented and raises
-        ``NotImplementedError``.
+        Whether ``"first_order"`` aligns the parameter domain (the disk phase
+        and, in 2D, the direction of the disk) as well as the codomain.
+        ``True`` rotates the disk to the first-order ellipse's major axis and,
+        in 2D, reverses a clockwise disk (``theta -> -theta``). ``False``
+        keeps the disk parameterization of the input, its direction included,
+        and rotates the codomain by the polar factor of the unnormalized
+        first-order block ``M1 = [a_1^1 | a_1^{-1}]``, the rotation nearest to
+        it (of ``M1 diag(1, -1)`` for a clockwise 2D disk): the
+        registered ``M1`` is symmetric positive definite (times
+        ``diag(1, -1)`` for a clockwise 2D disk), and in 3D its two columns
+        lie in the xy plane. A first-order ellipse that is a segment
+        (semi-axis ratio at most 1e-12) raises ``ValueError``. A 2D call whose
+        disks run in both directions warns once.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -194,15 +208,22 @@ class DiskHarmonicAnalysis(
             n_dim=self.n_dim,
             return_transform=self.return_transform,
             allow_first_order=True,
-            align_parameter=self.align_parameter,
             reflect=self.reflect,
         )
 
     def _register(self, coef_flat):
-        """Apply the configured registration to one flat coefficient vector."""
+        """Apply the configured registration to one flat coefficient vector.
+
+        Returns
+        -------
+        coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
+            Registered flat coefficients.
+        record : SampleRecord
+            What the registration read from the sample.
+        """
         method = self._resolve_method()
         if method is None:
-            return coef_flat
+            return coef_flat, SampleRecord()
         if method == "moment":
             return moment_register(coef_flat, self.n_dim, scale=self.scale)
         if method == "first_order":
@@ -215,8 +236,18 @@ class DiskHarmonicAnalysis(
 
         The first-order disk patch is an in-plane ellipse carried by the
         ``(n=1, m=±1)`` angular modes (``m=+1`` cosine, ``m=-1`` sine).
-        Its ellipse geometry gives the codomain rotation ``Omega`` (A) and
-        disk phase ``phi`` (B); the same transform is applied to every mode.
+        With ``align_parameter=True`` its ellipse geometry gives the codomain
+        rotation ``Omega`` (A) and disk phase ``phi`` (B); the same transform
+        is applied to every mode. With ``align_parameter=False`` the disk is
+        kept and the codomain is rotated by the polar factor of the
+        first-order block (:func:`first_order_polar_frame`).
+
+        Returns
+        -------
+        coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
+            Registered flat coefficients.
+        record : SampleRecord
+            The running direction of a 2D input.
         """
         n_dim = self.n_dim
         n_max = self.n_harmonics
@@ -234,6 +265,17 @@ class DiskHarmonicAnalysis(
 
         cos_col = mat[:, _idx(1, 1)]  # m=+1 -> cos(theta)
         sin_col = mat[:, _idx(1, -1)]  # m=-1 -> sin(theta)
+        m1 = np.column_stack([cos_col, sin_col])
+        record = SampleRecord(direction=running_direction(m1) if n_dim == 2 else 0)
+
+        if not self.align_parameter:
+            rotation, sigma = first_order_polar_frame(
+                m1, size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1))
+            )
+            s = self._first_order_scale(sigma[0], sigma[1])
+            out = (rotation @ mat) / s
+            out[:, _idx(0, 0)] = 0.0  # translation
+            return out.ravel(), record
 
         omega_inv, theta0, a, b = _first_order_frame(
             cos_col,
@@ -247,17 +289,7 @@ class DiskHarmonicAnalysis(
                 "registration='moment' or None."
             )
 
-        # Scale factor.
-        if self.scale:
-            scale_method = self.scale_method or "ellipse_area"
-            if scale_method == "semi_major_axis":
-                s = a
-            else:  # "ellipse_area"
-                if b <= _DEGREE1_RATIO_TOL * a:
-                    raise ValueError(_zero_area_message(b / a))
-                s = np.sqrt(np.pi * a * b)
-        else:
-            s = 1.0
+        s = self._first_order_scale(a, b)
 
         out = np.zeros_like(mat)
         for n in range(n_max + 1):
@@ -283,7 +315,18 @@ class DiskHarmonicAnalysis(
                 for mm in range(1, n + 1):
                     out[:, _idx(n, -mm)] *= -1
 
-        return out.ravel()
+        return out.ravel(), record
+
+    def _first_order_scale(self, a, b):
+        """The first_order size divisor from the semi-axes ``a >= b``."""
+        if not self.scale:
+            return 1.0
+        scale_method = self.scale_method or "ellipse_area"
+        if scale_method == "semi_major_axis":
+            return a
+        if b <= _DEGREE1_RATIO_TOL * a:
+            raise ValueError(_zero_area_message(b / a))
+        return np.sqrt(np.pi * a * b)  # "ellipse_area"
 
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
@@ -334,8 +377,10 @@ class DiskHarmonicAnalysis(
 
         Returns
         -------
-        ndarray of shape (n_dim * (n_harmonics+1)**2,)
+        coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
             Flat real-valued coefficient vector.
+        record : SampleRecord
+            What the registration read from the sample.
         """
         n_max = self.n_harmonics
         r = r_theta[:, 0]
@@ -409,12 +454,24 @@ class DiskHarmonicAnalysis(
                     f"Each sample must have n_dim={n_dim} columns; got {d_data}."
                 )
 
-        X_transformed = np.stack(
-            Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(call_for_sample)(i, self._transform_single, X_[i], r_theta[i])
-                for i in range(len(X_))
-            )
+        results = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
+            delayed(call_for_sample)(i, self._transform_single, X_[i], r_theta[i])
+            for i in range(len(X_))
         )
+        X_transformed = np.stack([coef for coef, _ in results])
+
+        if (
+            n_dim == 2
+            and self._resolve_method() == "first_order"
+            and not self.align_parameter
+        ):
+            warn_mixed_directions(
+                [record for _, record in results],
+                remedy=(
+                    "Mirror the specimens that are mirror images, then reverse "
+                    "the clockwise disk parameterizations (theta -> -theta)."
+                ),
+            )
 
         return X_transformed
 

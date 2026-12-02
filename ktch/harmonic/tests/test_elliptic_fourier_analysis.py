@@ -12,7 +12,11 @@ from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
 
 from ktch.datasets import load_outline_mosquito_wings
-from ktch.harmonic import EllipticFourierAnalysis, orient_counterclockwise
+from ktch.harmonic import (
+    EllipticFourierAnalysis,
+    orient_counterclockwise,
+    rotation_matrix_2d,
+)
 from ktch.harmonic._elliptic_fourier_analysis import (
     _compute_ellipse_geometry_3d,
     _ellipse_frame_3d,
@@ -2784,6 +2788,182 @@ class TestClockwise2dFirstOrder:
         assert abs(b1) < 1e-12 and abs(c1) < 1e-12
 
 
+class TestAlignParameterFalse:
+    """first_order with align_parameter=False keeps the parameterization.
+
+    The codomain is rotated by the polar factor of the unnormalized
+    1st-harmonic block M1, and every harmonic gets the same rotation and
+    scale; the start point and the running direction are those of the input.
+    """
+
+    N_H = 8
+
+    @classmethod
+    def _efa(cls, n_dim=2, **kwargs):
+        return EllipticFourierAnalysis(
+            n_harmonics=cls.N_H,
+            n_dim=n_dim,
+            registration="first_order",
+            align_parameter=False,
+            **kwargs,
+        )
+
+    @classmethod
+    def _blocks(cls, coef, n_dim=2):
+        """Harmonic blocks C_k (n_dim x 2: cosine and sine columns), k = 0..N_H."""
+        return np.moveaxis(np.asarray(coef).reshape(n_dim, 2, cls.N_H + 1), 2, 0)
+
+    @classmethod
+    def _raw(cls, X, n_dim=2):
+        efa = EllipticFourierAnalysis(
+            n_harmonics=cls.N_H, n_dim=n_dim, registration=None
+        )
+        return cls._blocks(efa.fit_transform([X])[0], n_dim)
+
+    @classmethod
+    def _registered(cls, X, n_dim=2, **kwargs):
+        return cls._blocks(cls._efa(n_dim, **kwargs).fit_transform([X])[0], n_dim)
+
+    @staticmethod
+    def _wing():
+        # Closed (the first point repeated), so that reversing the points and
+        # rolling them trace the same polygon exactly.
+        X = np.asarray(_load_wings_as_list(n_specimens=1)[0], dtype=float)
+        return np.vstack([X, X[:1]])
+
+    @staticmethod
+    def _curve_3d():
+        X, _ = _make_3d_outline(n_harmonics=6, t_num=400, rng=np.random.default_rng(3))
+        return X
+
+    @classmethod
+    def _shape(cls, n_dim):
+        return cls._wing() if n_dim == 2 else cls._curve_3d()
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("scale_method", ["semi_major_axis", "ellipse_area"])
+    def test_every_harmonic_gets_one_rotation_and_scale(self, n_dim, scale_method):
+        X = self._shape(n_dim)
+        raw = self._raw(X, n_dim)
+        out = self._registered(X, n_dim, scale_method=scale_method)
+        sigma = np.linalg.svd(raw[1], compute_uv=False)
+        if scale_method == "semi_major_axis":
+            s = sigma[0]
+        else:
+            s = np.sqrt(np.pi * sigma[0] * sigma[1])
+        A = np.hstack(raw[1:])
+        B = s * np.hstack(out[1:])
+        u, _, vt = np.linalg.svd(B @ A.T)
+        R = u @ vt  # the rotation that best maps A to B
+        assert np.linalg.det(R) == pytest.approx(1.0)
+        np.testing.assert_allclose(B, R @ A, atol=1e-10 * np.abs(A).max())
+        # The offsets are kept as align_parameter=True keeps them.
+        np.testing.assert_array_equal(out[0], raw[0])
+
+    def test_registered_first_harmonic_is_symmetric_positive_definite_2d(self):
+        X = self._wing()
+        for X_in, J in ((X, np.eye(2)), (X[::-1], np.diag([1.0, -1.0]))):
+            S = self._registered(X_in)[1] @ J
+            np.testing.assert_allclose(S, S.T, atol=1e-12)
+            assert np.all(np.linalg.eigvalsh(S) > 0)
+
+    def test_first_harmonic_vectors_go_to_the_xy_plane_3d(self):
+        m1 = self._registered(self._curve_3d(), 3)[1]
+        np.testing.assert_allclose(m1[2], 0.0, atol=1e-12)
+        S = m1[:2]
+        np.testing.assert_allclose(S, S.T, atol=1e-12)
+        assert np.all(np.linalg.eigvalsh(S) > 0)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_invariant_to_rotation_translation_and_scale(self, n_dim):
+        X = self._shape(n_dim)
+        rng = np.random.default_rng(7)
+        Q, _ = np.linalg.qr(rng.standard_normal((n_dim, n_dim)))
+        if np.linalg.det(Q) < 0:
+            Q[:, 0] = -Q[:, 0]
+        Y = 2.5 * X @ Q.T + rng.standard_normal(n_dim)
+        np.testing.assert_allclose(
+            self._registered(Y, n_dim)[1:], self._registered(X, n_dim)[1:], atol=1e-10
+        )
+
+    @pytest.mark.parametrize("clockwise", [False, True])
+    def test_moving_the_start_point_turns_the_output(self, clockwise):
+        # The start point is kept. Rolling the points shifts the phase by G
+        # (read from the raw 1st harmonic): harmonic k is multiplied by
+        # R(k phi) on the right, and the codomain turns by G^T (by G for a
+        # clockwise outline).
+        X = self._wing()
+        if clockwise:
+            X = X[::-1]
+        k = 37
+        rolled = np.vstack([X[k:-1], X[:k], X[k : k + 1]])
+        G = np.linalg.solve(self._raw(X)[1], self._raw(rolled)[1])
+        np.testing.assert_allclose(G @ G.T, np.eye(2), atol=1e-9)
+        phi = np.arctan2(G[1, 0], G[0, 0])
+        P = G if clockwise else G.T
+        out, out_rolled = self._registered(X), self._registered(rolled)
+        for j in range(1, self.N_H + 1):
+            np.testing.assert_allclose(
+                out_rolled[j], P @ out[j] @ rotation_matrix_2d(j * phi), atol=1e-9
+            )
+
+    def test_clockwise_outline_keeps_its_direction(self):
+        # The same outline traced the other way round (first point kept) has
+        # the signs of its sine coefficients reversed; nothing else changes.
+        X = self._wing()
+        ccw, cw = self._registered(X), self._registered(X[::-1])
+        J = np.diag([1.0, -1.0])
+        for j in range(1, self.N_H + 1):
+            np.testing.assert_allclose(cw[j], ccw[j] @ J, atol=1e-9)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_segment_raises(self, n_dim):
+        t = np.linspace(2 * np.pi / 100, 2 * np.pi, 100)
+        X = np.zeros((100, n_dim))
+        X[:, 0] = np.cos(t)  # out and back along the x axis
+        with pytest.raises(ValueError, match="segment"):
+            self._efa(n_dim).fit_transform([X])
+
+    def test_mixed_directions_warn_once(self):
+        X = [np.asarray(x, dtype=float) for x in _load_wings_as_list(n_specimens=3)]
+        X[1] = X[1][::-1]
+        with pytest.warns(
+            UserWarning, match="2 counter-clockwise, 1 clockwise"
+        ) as record:
+            self._efa().transform(X)
+        assert len(record) == 1
+        assert "orient_counterclockwise" in str(record[0].message)
+        # The warning points at the caller, through fit_transform too.
+        assert record[0].filename == __file__
+        with pytest.warns(UserWarning, match="both directions") as record:
+            self._efa().fit_transform(X)
+        assert record[0].filename == __file__
+
+    @pytest.mark.parametrize(
+        "n_dim, align_parameter, reversed_",
+        [(2, False, [0, 1, 2]), (2, True, [1]), (3, False, [1])],
+    )
+    def test_one_direction_aligned_or_3d_is_quiet(
+        self, n_dim, align_parameter, reversed_
+    ):
+        if n_dim == 2:
+            X = [np.asarray(x, dtype=float) for x in _load_wings_as_list(3)]
+        else:
+            rng = np.random.default_rng(5)
+            X = [_make_3d_outline(n_harmonics=6, rng=rng)[0] for _ in range(3)]
+        for i in reversed_:
+            X[i] = X[i][::-1]
+        efa = EllipticFourierAnalysis(
+            n_harmonics=self.N_H,
+            n_dim=n_dim,
+            registration="first_order",
+            align_parameter=align_parameter,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            efa.transform(X)
+
+
 class TestParameterT:
     """t[k] is the position of X[k] and t[-1] the period."""
 
@@ -3344,11 +3524,15 @@ class TestEllipticFourierRegistration:
         with pytest.raises(NotImplementedError, match="reserved"):
             efa.fit_transform([_make_ellipse(t_num=80)])
 
-    def test_align_parameter_false_not_implemented(self):
+    def test_align_parameter_false_return_transform_not_implemented(self):
         efa = EllipticFourierAnalysis(
-            n_harmonics=4, n_dim=2, registration="first_order", align_parameter=False
+            n_harmonics=4,
+            n_dim=2,
+            registration="first_order",
+            align_parameter=False,
+            return_transform=True,
         )
-        with pytest.raises(NotImplementedError, match="align_parameter"):
+        with pytest.raises(NotImplementedError, match="align_parameter=False"):
             efa.fit_transform([_make_ellipse(t_num=80)])
 
     def test_reflect_first_order_not_implemented(self):
@@ -3370,8 +3554,9 @@ class TestEllipticFourierRegistration:
 class TestNegligibleFirstHarmonic:
     """A first harmonic is read as zero relative to the whole shape."""
 
+    @pytest.mark.parametrize("align_parameter", [True, False])
     @pytest.mark.parametrize("n_dim", [2, 3])
-    def test_a_curve_traced_twice_raises(self, n_dim):
+    def test_a_curve_traced_twice_raises(self, n_dim, align_parameter):
         # The first harmonic of a curve traced twice is rounding (about 3e-15
         # against coefficients of size 1); normalizing by it gave outputs of
         # size about 1e14 without a warning.
@@ -3379,8 +3564,10 @@ class TestNegligibleFirstHarmonic:
         X = np.c_[np.cos(2 * t), np.sin(2 * t) + 0.1 * np.sin(4 * t)]
         if n_dim == 3:
             X = np.c_[X, 0.2 * np.cos(4 * t)]
-        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim)
-        with pytest.raises(ValueError, match="negligible"):
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=n_dim, align_parameter=align_parameter
+        )
+        with pytest.raises(ValueError, match="Degenerate"):
             efa.fit_transform([X])
 
     @pytest.mark.parametrize("n_jobs", [1, 2])
@@ -3392,13 +3579,16 @@ class TestNegligibleFirstHarmonic:
         with pytest.raises(ValueError, match=r"^Sample 1: Degenerate first harmonic"):
             efa.fit_transform([ellipse, traced_twice, ellipse])
 
+    @pytest.mark.parametrize("align_parameter", [True, False])
     @pytest.mark.parametrize("n_dim", [2, 3])
-    def test_the_reading_does_not_depend_on_the_units(self, n_dim):
+    def test_the_reading_does_not_depend_on_the_units(self, n_dim, align_parameter):
         t = np.linspace(0, 2 * np.pi, 200, endpoint=False)
         X = np.c_[3 * np.cos(t) + 0.3 * np.cos(2 * t), np.sin(t) + 0.2 * np.sin(3 * t)]
         if n_dim == 3:
             X = np.c_[X, 0.3 * np.sin(2 * t)]
-        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim)
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=n_dim, align_parameter=align_parameter
+        )
         ref = efa.fit_transform([X])
         harmonics = np.arange(ref.shape[1]) % 7 != 0  # the offsets keep the units
         for factor in (1e-8, 1e8):

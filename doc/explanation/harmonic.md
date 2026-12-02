@@ -130,7 +130,7 @@ The degree-1 ellipsoid fixes the principal axes only as lines: a half turn about
 
 An odd number of minus signs reverses the handedness of the parameter sphere. That is a reparameterization, not a mirror image of the shape, and unrelated to the `reflect` parameter.
 
-To keep a frame the input already carries, register with `align_parameter=False`: the coordinates are rotated onto the parameter axes and the parameter sphere is left as it is. This presupposes an upstream parameter alignment, which is detected from the orthogonality of the degree-1 columns. SPHARM-PDM's frame differs from ktch's by a half turn about z for every specimen, a sign convention of its basis functions; a rotation shared by all specimens leaves a shape analysis unchanged. See {doc}`../how-to/data/load_spharm`.
+To keep a frame the input already carries, register with `align_parameter=False`: the coordinates are rotated onto the parameter axes and the parameter sphere is left as it is. This presupposes an upstream parameter alignment, which `canonical_form_report` checks on the output (`"canonical"` when the input was aligned, `"coupled"` when it was not). SPHARM-PDM's frame differs from ktch's by a half turn about z for every specimen, a sign convention of its basis functions; a rotation shared by all specimens leaves a shape analysis unchanged. See {doc}`../how-to/data/load_spharm`.
 
 #### Correcting a specimen after registration
 

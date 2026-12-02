@@ -21,24 +21,29 @@ starting point of a contour, or the orientation of the parameter sphere).
 
 from __future__ import annotations
 
+import warnings
+from dataclasses import dataclass
+
 import numpy as np
 import numpy.typing as npt
 from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from .._warnings import user_stacklevel
+
 # Tolerance for detecting a near-zero shape size.
 _SIZE_TOL = 1e-12
-
-# Largest ratio sigma_min / sigma_max of the first-order singular values at
-# which the first-order ellipse is read as a segment: its second axis, and
-# with it the frame registration builds from that axis, is then not
-# determined.
-_DEGREE1_RATIO_TOL = 1e-12
 
 # Tolerance below which a principal-axis skewness is treated as zero (the
 # shape is symmetric along that axis, so its sign is intrinsically ambiguous).
 _SKEW_TOL = 1e-9
+
+# Largest ratio sigma_min / sigma_max of the first-order singular values at
+# which the first-order block is read as degenerate (its ellipse a segment):
+# its second axis, and with it a frame built from that axis (the polar factor
+# of align_parameter=False, the EFA-3D frame), is then not determined.
+_DEGREE1_RATIO_TOL = 1e-12
 
 # Registration methods reserved (contract only) but not implemented yet.
 _RESERVED_REGISTRATIONS = {"landmark", "rotational_match"}
@@ -133,8 +138,6 @@ def validate_registration(
     n_dim,
     return_transform,
     allow_first_order,
-    align_parameter=True,
-    allow_align_parameter_false=False,
     reflect=False,
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
@@ -157,12 +160,6 @@ def validate_registration(
         Whether the estimated transform is requested (not yet implemented).
     allow_first_order : bool
         Whether ``"first_order"`` is implemented for this estimator.
-    align_parameter : bool, default=True
-        Whether ``first_order`` aligns the parameter domain as well as the
-        codomain.
-    allow_align_parameter_false : bool, default=False
-        Whether ``align_parameter=False`` is implemented for this estimator.
-        Where it is not, ``False`` raises rather than silently aligning.
     reflect : bool, default=False
         Whether reflection removal is requested. Not implemented for any
         method; ``True`` raises.
@@ -174,8 +171,7 @@ def validate_registration(
         ``scale_method``, or ``return_transform`` with ``method=None``.
     NotImplementedError
         For reserved methods, unimplemented ``first_order``,
-        ``return_transform``, ``align_parameter=False`` where it is not
-        implemented, or ``reflect=True``.
+        ``return_transform``, or ``reflect=True``.
     """
     if method not in _VALID_REGISTRATIONS:
         raise ValueError(
@@ -197,15 +193,6 @@ def validate_registration(
             "registration='first_order' is not yet implemented for this "
             "estimator; use registration='moment' or registration=None."
         )
-    if (
-        method == "first_order"
-        and not align_parameter
-        and not allow_align_parameter_false
-    ):
-        raise NotImplementedError(
-            "align_parameter=False is not yet implemented; 'first_order' "
-            "always aligns the parameter domain. Use align_parameter=True."
-        )
     if n_dim not in (2, 3):
         raise ValueError(
             f"registration='{method}' applies to 2D/3D shape data only; got "
@@ -222,6 +209,159 @@ def validate_registration(
     if return_transform:
         raise NotImplementedError(
             "return_transform is not yet implemented for this estimator."
+        )
+
+
+@dataclass(frozen=True)
+class SampleRecord:
+    """What registration records about one sample besides its coefficients.
+
+    The per-sample kernels run in parallel and return this record next to the
+    coefficients, so that ``transform`` can report on the whole call.
+
+    Attributes
+    ----------
+    direction : int
+        Running direction of a 2D input, read from the sign of the
+        determinant of its first-order block (:func:`running_direction`):
+        ``1`` counter-clockwise, ``-1`` clockwise. ``0`` where the
+        registration does not read it (3D, ``moment``, ``None``) or the
+        determinant is zero.
+    """
+
+    direction: int = 0
+
+
+def running_direction(m1):
+    """Running direction of a 2D sample from its first-order block.
+
+    Parameters
+    ----------
+    m1 : ndarray of shape (2, 2)
+        First-order block: the cosine and the sine coefficient vectors as
+        columns.
+
+    Returns
+    -------
+    int
+        ``1`` if ``det m1 > 0`` (counter-clockwise), ``-1`` if negative
+        (clockwise), ``0`` if zero.
+    """
+    return int(np.sign(np.linalg.det(np.asarray(m1, dtype=float))))
+
+
+def first_order_polar_frame(m1, *, size_tol):
+    """Codomain rotation of ``align_parameter=False`` from the first-order block.
+
+    ``align_parameter=False`` keeps the parameterization of the input and
+    rotates the codomain by the rotation nearest to the unnormalized
+    first-order block ``M1`` (its polar factor), so that the images of the
+    parameter axes go to the codomain axes of the same name as nearly as a
+    rotation allows:
+
+    - 2D (``M1`` is 2 x 2): ``R = polar(M1 diag(1, s))^T`` with ``s`` the sign
+      of ``det M1``. ``R M1`` is symmetric positive definite times
+      ``diag(1, s)``, so a clockwise input keeps its running direction.
+    - 3D curve or disk (``M1`` is 3 x 2): with ``Q = polar(M1)``
+      (orthonormal columns ``q1, q2``), ``R = [q1, q2, q1 x q2]^T``. The two
+      columns go to the xy plane, and the first two rows of ``R M1`` are
+      symmetric positive definite.
+    - Sphere (``M1`` is 3 x 3, columns for the parameter axes x, y, z):
+      ``R = polar(M1)^T``, and ``R M1`` is symmetric positive definite. A
+      left-handed ``M1`` (``det M1 < 0``) has no proper ``R`` with that
+      property: a proper codomain rotation cannot map the images of the
+      parameter axes to the codomain axes without also reversing the
+      parameter sphere.
+
+    Parameters
+    ----------
+    m1 : ndarray of shape (n_dim, 2) or (3, 3)
+        First-order block: for a curve or a disk (``n_dim`` in ``(2, 3)``)
+        the cosine and the sine coefficient vectors as columns; for a sphere
+        the images of the parameter axes x, y and z as columns.
+    size_tol : float
+        Size at or below which the semi-major axis (largest singular value)
+        is read as zero (:func:`negligible_size`).
+
+    Returns
+    -------
+    rotation : ndarray of shape (n_dim, n_dim)
+        Proper rotation (``det = +1``), left-applied to every coefficient
+        vector.
+    sigma : ndarray of shape (n_columns,)
+        Singular values of ``M1`` in descending order: the semi-axes of the
+        first-order ellipse or ellipsoid.
+
+    Raises
+    ------
+    ValueError
+        If the semi-major axis is at or below ``size_tol``; if
+        ``sigma_min / sigma_max`` is at most ``_DEGREE1_RATIO_TOL`` (the
+        ellipse is a segment, or the ellipsoid is flat, and the frame is not
+        determined); or if the 3 x 3 block is left-handed.
+    """
+    m1 = np.asarray(m1, dtype=float)
+    sphere = m1.shape[1] == 3
+    ellipse = "ellipsoid" if sphere else "ellipse"
+    u, sigma, vt = np.linalg.svd(m1, full_matrices=False)
+    if not sigma[0] > size_tol:
+        raise ValueError(
+            f"Degenerate first-order {ellipse} (near-zero semi-major axis); "
+            "cannot register. Use registration='moment' or None."
+        )
+    if sigma[-1] <= _DEGREE1_RATIO_TOL * sigma[0]:
+        raise ValueError(
+            f"Degenerate first-order {ellipse} (semi-axis ratio "
+            f"{sigma[-1] / sigma[0]:.2e} <= {_DEGREE1_RATIO_TOL:.0e}): "
+            "align_parameter=False takes its frame from the first-order "
+            f"{ellipse}, which is {'flat' if sphere else 'a segment'} here. "
+            "Use align_parameter=True or registration='moment'."
+        )
+    q = u @ vt
+    if sphere:
+        if np.linalg.det(q) < 0:
+            raise ValueError(
+                "align_parameter=False: the degree-1 columns form a left-handed "
+                "frame, and a proper codomain rotation cannot map them to the "
+                "codomain axes without also flipping the parameter sphere. Use "
+                "align_parameter=True, or mirror the input first."
+            )
+        return q.T, sigma
+    if m1.shape[0] == 2:
+        q = q @ np.diag([1.0, float(running_direction(m1))])
+        return q.T, sigma
+    return np.vstack([q[:, 0], q[:, 1], np.cross(q[:, 0], q[:, 1])]), sigma
+
+
+def warn_mixed_directions(records, *, remedy):
+    """Warn once when the 2D samples of one call run in both directions.
+
+    A setting that keeps the running direction of the input relies on the
+    samples being traced in one direction: a homologous parameterization does
+    not change direction between two shapes that are not mirror images. Both
+    directions in one call come from inconsistent digitization or from mirror
+    images that were not mirrored. All clockwise is consistent and quiet.
+
+    Parameters
+    ----------
+    records : iterable of SampleRecord
+        Records of the samples of one call.
+    remedy : str
+        Sentence that says how to orient the inputs of this estimator.
+    """
+    directions = [r.direction for r in records]
+    n_ccw = sum(d > 0 for d in directions)
+    n_cw = sum(d < 0 for d in directions)
+    if n_ccw and n_cw:
+        warnings.warn(
+            f"The samples run in both directions ({n_ccw} counter-clockwise, "
+            f"{n_cw} clockwise), and align_parameter=False keeps the "
+            "running direction of each input: the same shape traced the "
+            "other way round has the signs of its sine coefficients "
+            "reversed. Mixed directions come from inconsistent digitization "
+            f"or from mirror images that were not mirrored. {remedy}",
+            UserWarning,
+            stacklevel=user_stacklevel(),
         )
 
 
@@ -291,7 +431,7 @@ def moment_register(
     n_dim: int,
     *,
     scale: bool = True,
-) -> npt.NDArray[np.float64]:
+) -> tuple[npt.NDArray[np.float64], SampleRecord]:
     """Apply moment-based codomain registration to a flat coefficient vector.
 
     Removes translation (constant mode -> 0), rotates the codomain to the
@@ -311,8 +451,10 @@ def moment_register(
 
     Returns
     -------
-    ndarray of shape (n_dim * n_modes,)
+    coef : ndarray of shape (n_dim * n_modes,)
         Registered flat coefficients in the same layout as the input.
+    record : SampleRecord
+        What the registration read from the sample.
 
     Raises
     ------
@@ -337,7 +479,7 @@ def moment_register(
             )
         rotated = rotated / size
 
-    return rotated.ravel()
+    return rotated.ravel(), SampleRecord()
 
 
 ###########################################################
@@ -378,8 +520,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
     align_parameter : bool, default=True
         Whether ``first_order`` aligns the parameter domain as well as the
         codomain. ``False`` aligns the codomain only and keeps the
-        parameterization as given; concrete registrations state whether they
-        implement it.
+        parameterization as given.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -427,7 +568,10 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         return self.method
 
     def _register_single(self, coef_flat):
-        """Register one flat sample vector (subclass kernel)."""
+        """Register one flat sample vector (subclass kernel).
+
+        Returns the registered vector and the sample's :class:`SampleRecord`.
+        """
         raise NotImplementedError
 
     # -- scikit-learn API -------------------------------------------------
@@ -464,11 +608,11 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         """
         check_is_fitted(self)
         X = validate_data(self, X, dtype="float64", reset=False)
-        registered = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
+        results = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
             delayed(call_for_sample)(i, self._register_single, row)
             for i, row in enumerate(X)
         )
-        return np.stack(registered)
+        return np.stack([coef for coef, _ in results])
 
 
 class _BaseHarmonicRegistration(OneToOneFeatureMixin, _BaseRegistration):

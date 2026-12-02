@@ -253,7 +253,29 @@ class TestFirstOrderForm:
 
 
 class TestOtherRegistrations:
-    """moment and unregistered output."""
+    """align_parameter=False, moment and unregistered output."""
+
+    @pytest.mark.filterwarnings("ignore:The samples run in both directions")
+    def test_align_parameter_false_output_is_coupled(self, config):
+        coeffs = config.register(align_parameter=False)
+        report = canonical_form_report(config.estimator(align_parameter=False), coeffs)
+        assert report.label.tolist() == ["coupled"] * N_SAMPLES
+        assert report.population.status == "aligned"
+
+    def test_clockwise_output_is_coupled_with_its_direction(self):
+        # align_parameter=False keeps a clockwise outline clockwise: Q = E J.
+        # The label does not depend on the direction; the direction says it.
+        efa = EllipticFourierAnalysis(n_harmonics=6, align_parameter=False)
+        X = [
+            np.asarray(x, dtype=float) for x in load_outline_mosquito_wings().coords[:4]
+        ]
+        X[1] = X[1][::-1]
+        with pytest.warns(UserWarning, match="both directions"):
+            coeffs = efa.transform(X)
+        report = canonical_form_report(efa, coeffs)
+        assert report.label.tolist() == ["coupled"] * 4
+        assert report.direction.tolist() == [1, -1, 1, 1]
+        assert report.population.status == "aligned"
 
     def test_moment_output_is_checked_against_its_own_form(self, config):
         coeffs = config.register(registration="moment")
@@ -393,6 +415,27 @@ class TestTolerances:
             mirrored, np.broadcast_to(report.population.rotation, (N_SAMPLES, 3, 3))
         )
         assert _report(config, undone).population.status == "aligned"
+
+    def test_a_common_shift_of_both_directions_is_not_uniform(self):
+        # Folding a clockwise specimen by diag(1, -1) inverts a parameter
+        # operation, so a common start-point shift reads as not uniform; a
+        # common codomain rotation still reads as uniform.
+        efa = EllipticFourierAnalysis(n_harmonics=6, align_parameter=False)
+        X = [
+            np.asarray(x, dtype=float) for x in load_outline_mosquito_wings().coords[:4]
+        ]
+        X[1] = X[1][::-1]
+        with pytest.warns(UserWarning, match="both directions"):
+            coeffs = efa.transform(X)
+        config = _Config("efa2d")
+        shifted = config.parameter(coeffs, [0.7] * 4)
+        assert canonical_form_report(efa, shifted).population.status == "not_uniform"
+        turned = config.codomain(
+            coeffs, np.broadcast_to(rotation_matrix_2d(0.7), (4, 2, 2))
+        )
+        # (side "neither": align_parameter=False output is coupled, so S is
+        # not diagonal on either side.)
+        assert canonical_form_report(efa, turned).population.status == "uniform"
 
 
 class TestInputs:

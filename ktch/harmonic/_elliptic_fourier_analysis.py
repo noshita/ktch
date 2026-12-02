@@ -32,9 +32,13 @@ from .._warnings import user_stacklevel
 from ._registration import (
     _DEGREE1_RATIO_TOL,
     REFLECT_NOT_IMPLEMENTED,
+    SampleRecord,
     call_for_sample,
+    first_order_polar_frame,
     moment_register,
     negligible_size,
+    running_direction,
+    warn_mixed_directions,
 )
 
 # Tolerance for detecting degenerate (near-zero) geometric quantities
@@ -92,22 +96,37 @@ class EllipticFourierAnalysis(
         ``"ellipse_area"`` raises ``ValueError`` for a sample whose
         first-order ellipse is a segment, which has no area.
     align_parameter : bool, default=True
-        Whether to align the parameter domain in ``"first_order"``: the start
-        point (phase) and, in 2D, the running direction. A 2D outline whose
-        first-harmonic ellipse runs clockwise is reversed (``t -> -t``) so that
-        the same shape digitized in either direction gives the same
-        coefficients (see :func:`orient_counterclockwise` for how this compares
-        with the outline's signed area). The running direction of
-        a 3D curve is kept. Only ``True`` is implemented (it is always
-        applied); ``False`` raises ``NotImplementedError``.
+        Whether ``"first_order"`` aligns the parameter domain (the start point
+        and, in 2D, the running direction) as well as the codomain.
+
+        - ``True`` moves the start point (phase) to an end of the 1st-harmonic
+          ellipse's major axis. A 2D outline whose 1st-harmonic ellipse runs
+          clockwise is reversed (``t -> -t``) so that the same shape digitized
+          in either direction gives the same coefficients (see
+          :func:`orient_counterclockwise` for how this compares with the
+          outline's signed area). The offsets (index 0, the position) are the
+          exception: they are a weighted mean of the points, and the weights
+          depend on the direction. The running direction of a 3D curve is kept.
+        - ``False`` keeps the parameterization of the input, its start point
+          and running direction included, and rotates the codomain by the
+          polar factor of the unnormalized 1st-harmonic block
+          ``M1 = [[a_1, b_1], [c_1, d_1]]`` (in 3D with the row ``[e_1, f_1]``),
+          the rotation nearest to it; for a clockwise 2D outline, of
+          ``M1 diag(1, -1)``. The registered ``M1`` is symmetric positive
+          definite (times ``diag(1, -1)`` for a clockwise 2D outline), and in
+          3D its two columns lie in the xy plane. A 1st-harmonic ellipse that
+          is a segment (semi-axis ratio at most 1e-12) raises ``ValueError``.
+          A 2D call whose outlines run in both directions warns once; orient
+          them with :func:`orient_counterclockwise`. ``return_transform`` is
+          not yet implemented with ``False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
         To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the registration parameters as extra output columns.
-        Currently only for ``"first_order"`` with ``n_dim`` in ``(2, 3)``;
-        other methods raise ``NotImplementedError``.
+        Currently only for ``"first_order"`` with ``align_parameter=True`` and
+        ``n_dim`` in ``(2, 3)``; other settings raise ``NotImplementedError``.
 
         - 2D: Appends ``[psi, scale]`` to the end of the coefficient vector.
         - 3D: Appends ``[alpha, beta, gamma, phi, scale]`` to the end.
@@ -366,11 +385,10 @@ class EllipticFourierAnalysis(
                 "implemented only for registration='first_order' with "
                 "n_dim in (2, 3)."
             )
-        if method == "first_order" and not self.align_parameter:
+        if return_extras and not self.align_parameter:
             raise NotImplementedError(
-                "align_parameter=False is not yet implemented; 'first_order' "
-                "always aligns the parameter domain (phase). Use "
-                "align_parameter=True."
+                "return_transform/return_orientation_scale is not yet "
+                "implemented for align_parameter=False."
             )
 
     def fit(self, X, y=None):
@@ -488,12 +506,22 @@ class EllipticFourierAnalysis(
 
         _check_t(X_, t_)
 
-        X_transformed = np.stack(
-            Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(call_for_sample)(i, self._transform_single, X_[i], t_[i])
-                for i in range(len(X_))
-            )
+        results = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
+            delayed(call_for_sample)(i, self._transform_single_record, X_[i], t_[i])
+            for i in range(len(X_))
         )
+        X_transformed = np.stack([coef for coef, _ in results])
+
+        if method == "first_order" and n_dim == 2 and not self.align_parameter:
+            warn_mixed_directions(
+                [record for _, record in results],
+                remedy=(
+                    "Mirror the specimens that are mirror images, then orient "
+                    "the outlines with orient_counterclockwise, which agrees "
+                    "with the direction counted here unless an outline's "
+                    "first-harmonic ellipse is very thin."
+                ),
+            )
 
         return X_transformed
 
@@ -584,6 +612,24 @@ class EllipticFourierAnalysis(
             Flat Fourier coefficient vector. Per axis the layout is
             ``[cos_0..cos_n, sin_0..sin_n]``, concatenated over the axes.
         """
+        return self._transform_single_record(X, t, duplicated_points)[0]
+
+    def _transform_single_record(
+        self,
+        X: np.ndarray,
+        t: np.ndarray | None = None,
+        duplicated_points: str = "infinitesimal",
+    ):
+        """:meth:`_transform_single` with the sample's :class:`SampleRecord`.
+
+        Returns
+        -------
+        X_transformed : ndarray
+            Flat Fourier coefficient vector (see :meth:`_transform_single`).
+        record : SampleRecord
+            What the registration read from the sample: the running direction
+            of a 2D outline under ``"first_order"``.
+        """
         n_harmonics = self.n_harmonics
 
         if t is None and self.n_dim not in (2, 3):
@@ -625,7 +671,7 @@ class EllipticFourierAnalysis(
             return out
 
         if method is None:
-            return np.hstack(_raw_rows())
+            return np.hstack(_raw_rows()), SampleRecord()
 
         if method == "moment":
             if return_extras:
@@ -641,6 +687,14 @@ class EllipticFourierAnalysis(
                 "scale=False (form space) is not yet implemented for "
                 "registration='first_order'."
             )
+        m1 = np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
+        record = SampleRecord(direction=running_direction(m1) if n_dim == 2 else 0)
+        if not self.align_parameter:
+            registered = self._polar_frame_register(
+                cos_rows, sin_rows, m1, scale_method
+            )
+            return registered, record
+
         # New scale_method names map onto the legacy values understood by
         # _normalize_2d/_normalize_3d ("ellipse_area" -> "area").
         legacy_sm = (
@@ -693,7 +747,35 @@ class EllipticFourierAnalysis(
             )
 
         if return_extras:
-            return np.hstack(rows + extras)
+            return np.hstack(rows + extras), record
+        return np.hstack(rows), record
+
+    def _polar_frame_register(self, cos_rows, sin_rows, m1, scale_method):
+        """``align_parameter=False``: rotate the codomain by the polar factor of ``M1``.
+
+        The parameterization is kept; every harmonic ``k >= 1`` becomes
+        ``R C_k / scale`` with ``R`` from :func:`first_order_polar_frame`. The
+        offsets (index 0) are kept as ``align_parameter=True`` keeps them.
+        """
+        n_dim = len(cos_rows)
+        rotation, sigma = first_order_polar_frame(
+            m1,
+            size_tol=negligible_size(
+                [row[1:] for row in cos_rows] + [row[1:] for row in sin_rows]
+            ),
+        )
+        if scale_method is None:
+            scale_method = "semi_major_axis" if n_dim == 2 else "ellipse_area"
+        if scale_method == "semi_major_axis":
+            s = sigma[0]
+        else:  # "ellipse_area"
+            s = np.sqrt(np.pi * sigma[0] * sigma[1])
+        cos = rotation @ np.array([row[1:] for row in cos_rows]) / s
+        sin = rotation @ np.array([row[1:] for row in sin_rows]) / s
+        rows = []
+        for d in range(n_dim):
+            rows.append(np.append(cos_rows[d][0], cos[d]))
+            rows.append(np.append(sin_rows[d][0], sin[d]))
         return np.hstack(rows)
 
     def _transform_single_2d(

@@ -34,8 +34,10 @@ from sklearn.utils.parallel import Parallel, delayed
 
 from ._registration import (
     _DEGREE1_RATIO_TOL,
+    SampleRecord,
     _BaseHarmonicRegistration,
     call_for_sample,
+    first_order_polar_frame,
     infer_l_max,
     moment_register,
     negligible_size,
@@ -47,11 +49,6 @@ _POLE_TOL = 1e-12
 
 # Tolerance below which a principal-axis skewness is treated as zero.
 _SKEW_TOL = 1e-9
-
-# Largest cosine between two degree-1 columns for the parameter sphere to
-# count as already aligned (align_parameter=False). SPHARM-PDM writes six
-# decimals, and an aligned .coef file shows cosines of order 1e-5.
-_DEGREE1_COSINE_TOL = 1e-3
 
 # Domains a rotation can act on; see rotate_spharm_coeffs.
 _ROTATION_DOMAINS = ("parameter", "codomain", "coupled")
@@ -216,8 +213,6 @@ class SphericalHarmonicAnalysis(
             n_dim=self.n_dim,
             return_transform=self.return_transform,
             allow_first_order=True,
-            align_parameter=self.align_parameter,
-            allow_align_parameter_false=True,
             reflect=self.reflect,
         )
         if method == "first_order" and self.n_dim != 3:
@@ -228,7 +223,10 @@ class SphericalHarmonicAnalysis(
             )
 
     def _register(self, coef_flat):
-        """Apply the configured registration to one flat coefficient vector."""
+        """Apply the configured registration to one flat coefficient vector.
+
+        Returns the registered vector and the sample's :class:`SampleRecord`.
+        """
         return _register_spharm_coef(
             coef_flat,
             self.n_dim,
@@ -303,6 +301,8 @@ class SphericalHarmonicAnalysis(
         X_transformed : ndarray of shape (3 * (l_max + 1)**2,), float64
             Flat real-valued SPHARM coefficient vector.
             Layout: ``[cx_0_0, ..., cy_0_0, ..., cz_0_0, ...]``.
+        record : SampleRecord
+            What the registration read from the sample.
         """
         l_max = self.n_harmonics
         theta = theta_phi[:, 0]
@@ -379,14 +379,11 @@ class SphericalHarmonicAnalysis(
                     f"Each sample must have n_dim={n_dim} columns; got {d_data}."
                 )
 
-        X_transformed = np.stack(
-            Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
-                for i in range(len(X_))
-            )
+        results = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
+            delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
+            for i in range(len(X_))
         )
-
-        return X_transformed
+        return np.stack([coef for coef, _ in results])
 
     def get_feature_names_out(
         self, input_features: None | npt.ArrayLike = None
@@ -531,13 +528,17 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         first-order ellipsoid is flat, which has no volume.
     align_parameter : bool, default=True
         Whether ``"first_order"`` rotates the parameter sphere as well as the
-        codomain. ``False`` rotates the codomain only and keeps the
-        parameterization as given, for input whose parameter sphere is
-        already aligned or already carries a correspondence, such as
-        SPHARM-PDM ``.coef`` files (with ``scale=False`` this reproduces
-        their ``_ellalign`` output up to a half turn about z, see Notes). It
-        warns when the degree-1 columns are not orthogonal. Ignored by
-        ``"moment"``.
+        codomain. ``False`` rotates the codomain only, by the rotation nearest
+        to the degree-1 block, and keeps the parameterization as given, for
+        input whose parameter sphere is already aligned or already carries a
+        correspondence, such as SPHARM-PDM ``.coef`` files (with
+        ``scale=False`` this reproduces their ``_ellalign`` output up to a
+        half turn about z, see Notes). Whether the input's parameter sphere
+        was aligned can be checked on the output with
+        :func:`canonical_form_report`: ``"canonical"`` when it was,
+        ``"coupled"`` when it was not. For coefficients read from a file, the
+        file's rounding shows in ``d_s``: pass a tolerance above it, or read
+        ``d_s``. Ignored by ``"moment"``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -561,14 +562,19 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     reparameterization-invariant third moment, which is ill-conditioned for
     near-symmetric shapes.
 
-    With ``align_parameter=False`` the codomain is rotated so that the images
-    of the parameter axes fall on x, y, and z (the nearest rotation to the
-    normalized degree-1 columns) and the parameter sphere is left as it is.
-    The input's frame is kept; the registered degree-1 block is diagonal in
-    the input's axis order. SPHARM-PDM's ``_ellalign`` frame is this output
-    turned by a half turn about z, ``diag(-1, -1, 1)`` on the codomain,
-    because its degree-1 basis functions follow the Condon-Shortley sign. The
-    turn is the same for every specimen.
+    With ``align_parameter=False`` the codomain is rotated by ``Rᵀ``, the
+    transpose of the rotation nearest to the unnormalized degree-1 block
+    ``M1 = R S`` (its polar factor; columns for the parameter axes x, y, z),
+    so that the images of the parameter axes fall on x, y, and z as nearly as
+    a rotation allows, and the parameter sphere is left as it is. The input's
+    frame is kept; the registered degree-1 block ``S`` is symmetric positive
+    definite, and diagonal in the input's axis order when the degree-1
+    columns are orthogonal. A left-handed ``M1`` (``det M1 < 0``) and a flat
+    ellipsoid (semi-axis ratio at most 1e-12) raise ``ValueError``.
+    SPHARM-PDM's ``_ellalign`` frame is this output turned by a half turn
+    about z, ``diag(-1, -1, 1)`` on the codomain, because its degree-1 basis
+    functions follow the Condon-Shortley sign. The turn is the same for every
+    specimen.
 
     Examples
     --------
@@ -611,8 +617,6 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             n_dim=self.n_dim,
             return_transform=self.return_transform,
             allow_first_order=True,
-            align_parameter=self.align_parameter,
-            allow_align_parameter_false=True,
             reflect=self.reflect,
         )
         if method == "first_order" and self.n_dim != 3:
@@ -623,6 +627,7 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             )
 
     def _register_single(self, coef_flat):
+        """Register one flat vector; return it with its :class:`SampleRecord`."""
         return _register_spharm_coef(
             coef_flat,
             self.n_dim,
@@ -643,7 +648,15 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
 def _first_order_register_coef(
     coef_flat, n_dim, *, scale, scale_method, align_parameter=True
 ):
-    """first_order registration of one flat real SPHARM coefficient vector."""
+    """first_order registration of one flat real SPHARM coefficient vector.
+
+    Returns
+    -------
+    coef : ndarray of shape (n_dim * (l_max+1)**2,)
+        Registered flat coefficients.
+    record : SampleRecord
+        What the registration read from the sample.
+    """
     coef_flat = np.asarray(coef_flat, dtype=float)
     n_coeffs = coef_flat.size // n_dim
     l_max = int(round(n_coeffs**0.5)) - 1
@@ -684,9 +697,10 @@ def _first_order_register_coef(
         rot = u_mat.T
     else:
         # Codomain only: the parameterization is kept as given and each
-        # parameter axis is sent to the codomain axis of the same name.
+        # parameter axis is sent, as nearly as a rotation allows, to the
+        # codomain axis of the same name.
         rotated = mat.T
-        rot = _codomain_frame_from_degree1(m1_xyz, size_tol=negligible_size(mat[:, 1:]))
+        rot, _ = first_order_polar_frame(m1_xyz, size_tol=negligible_size(mat[:, 1:]))
 
     # Codomain rotation + scale + translation removal.
     if scale:
@@ -709,69 +723,7 @@ def _first_order_register_coef(
 
     out = (rot @ rotated.T) / s
     out[:, 0] = 0.0  # drop the constant (l=0) mode
-    return out.ravel()
-
-
-def _codomain_frame_from_degree1(m1_xyz, *, size_tol=0.0):
-    """Codomain rotation sending the degree-1 columns to the codomain axes.
-
-    The rows of the result are, as nearly as a rotation allows, the
-    normalized columns of ``m1_xyz`` (the images of the parameter axes), in
-    the input's order and with the input's signs. When the columns are
-    orthogonal this is that matrix itself, as in SPHARM-PDM's coordinate
-    alignment; otherwise it is the nearest orthogonal matrix (polar factor),
-    and beyond ``_DEGREE1_COSINE_TOL`` a warning says so.
-
-    Parameters
-    ----------
-    m1_xyz : ndarray of shape (3, 3)
-        Degree-1 block with columns for the parameter axes x, y, z.
-    size_tol : float, default=0.0
-        Length at or below which a column is read as zero
-        (:func:`~ktch.harmonic._registration.negligible_size`).
-
-    Returns
-    -------
-    rot : ndarray of shape (3, 3)
-        Orthogonal matrix to apply to the codomain.
-    """
-    norms = np.linalg.norm(m1_xyz, axis=0)
-    if np.any(norms <= size_tol):
-        raise ValueError(
-            "Degenerate first-order ellipsoid (a parameter axis maps to a "
-            "near-zero vector); cannot register with align_parameter=False."
-        )
-    unit_cols = m1_xyz / norms
-    cosines = unit_cols.T @ unit_cols
-    max_cos = np.max(np.abs(cosines - np.eye(3)))
-    if max_cos > _DEGREE1_COSINE_TOL:
-        warnings.warn(
-            "align_parameter=False: the degree-1 columns are not orthogonal "
-            f"(max |cos| = {max_cos:.2e}): the parameter sphere of this "
-            "specimen is not aligned to its first-order ellipsoid, and the "
-            "result does not reproduce SPHARM-PDM's ellipsoid alignment. The "
-            "codomain is rotated by the nearest rotation and the "
-            "parameterization is kept; the registered specimens are then only "
-            "as consistent as their parameterizations are (for example, by a "
-            "shared template). Use align_parameter=True to align the "
-            "parameter sphere from the ellipsoid instead.",
-            UserWarning,
-            stacklevel=3,
-        )
-    # Nearest rotation: polar factor of the normalized columns as rows. On
-    # orthogonal columns this is that matrix itself; on a six-decimal .coef
-    # file the two differ by the file's own rounding (~1e-6), which is also
-    # how far either is from what SPHARM-PDM computed in memory.
-    u_n, _, vt_n = np.linalg.svd(unit_cols.T)
-    rot = u_n @ vt_n
-    if np.linalg.det(rot) < 0:
-        raise ValueError(
-            "align_parameter=False: the degree-1 columns form a left-handed "
-            "frame, and a proper codomain rotation cannot map them to the "
-            "codomain axes without also flipping the parameter sphere. Use "
-            "align_parameter=True, or mirror the input first."
-        )
-    return rot
+    return out.ravel(), SampleRecord()
 
 
 def _register_spharm_coef(
@@ -783,9 +735,17 @@ def _register_spharm_coef(
     scale_method,
     align_parameter=True,
 ):
-    """Register one flat real SPHARM coefficient vector."""
+    """Register one flat real SPHARM coefficient vector.
+
+    Returns
+    -------
+    coef : ndarray of shape (n_dim * (l_max+1)**2,)
+        Registered flat coefficients.
+    record : SampleRecord
+        What the registration read from the sample.
+    """
     if method is None:
-        return np.asarray(coef_flat, dtype=float)
+        return np.asarray(coef_flat, dtype=float), SampleRecord()
     if method == "moment":
         return moment_register(coef_flat, n_dim, scale=scale)
     if method == "first_order":

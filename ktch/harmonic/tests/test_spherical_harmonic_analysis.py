@@ -10,6 +10,7 @@ from sklearn.utils.estimator_checks import parametrize_with_checks
 from ktch.harmonic import (
     SphericalHarmonicAnalysis,
     SphericalHarmonicRegistration,
+    canonical_form_report,
     rotate_spharm_coeffs,
     spharm,
     xyz2spherical,
@@ -1223,18 +1224,16 @@ class TestSPHARMRegistration:
             n_harmonics=l_max, registration=None, n_jobs=1
         ).transform([X], theta_phi=[theta_phi])
         # The degree-1 frame of this specimen is right-handed.
-        with pytest.warns(UserWarning, match="not orthogonal"):
-            from_mesh = SphericalHarmonicAnalysis(
-                n_harmonics=l_max,
-                registration="first_order",
-                align_parameter=False,
-                scale=False,
-                n_jobs=1,
-            ).transform([X], theta_phi=[theta_phi])
-        with pytest.warns(UserWarning, match="not orthogonal"):
-            from_coeffs = SphericalHarmonicRegistration(
-                method="first_order", align_parameter=False, scale=False
-            ).fit_transform(raw)
+        from_mesh = SphericalHarmonicAnalysis(
+            n_harmonics=l_max,
+            registration="first_order",
+            align_parameter=False,
+            scale=False,
+            n_jobs=1,
+        ).transform([X], theta_phi=[theta_phi])
+        from_coeffs = SphericalHarmonicRegistration(
+            method="first_order", align_parameter=False, scale=False
+        ).fit_transform(raw)
         assert_allclose(from_mesh, from_coeffs, atol=1e-12)
 
     @pytest.mark.parametrize("registration", ["first_order", "moment"])
@@ -1618,10 +1617,9 @@ class TestAlignParameterFalse:
         # Whatever the input, the output is one codomain rotation of it (no
         # parameter rotation), applied to every degree, with l=0 dropped.
         raw = self._unaligned(4, seed=8)
-        with pytest.warns(UserWarning, match="not orthogonal"):
-            out = SphericalHarmonicRegistration(
-                method="first_order", scale=False, align_parameter=False
-            ).fit_transform(raw)
+        out = SphericalHarmonicRegistration(
+            method="first_order", scale=False, align_parameter=False
+        ).fit_transform(raw)
         n_coeffs = raw.shape[1] // 3
         mat_in = raw[0].reshape(3, n_coeffs)
         mat_out = out[0].reshape(3, n_coeffs)
@@ -1631,13 +1629,62 @@ class TestAlignParameterFalse:
         assert_allclose(mat_out[:, 1:], q @ mat_in[:, 1:], atol=1e-10)
         assert_allclose(mat_out[:, 0], 0.0, atol=0)
 
-    def test_warns_on_nonorthogonal_degree1(self):
-        # Turning the parameter sphere alone breaks the precondition.
-        raw = self._unaligned(2, seed=9)
-        with pytest.warns(UserWarning, match="not orthogonal"):
+    def test_registered_degree1_block_is_symmetric_positive_definite(self):
+        # The codomain is turned by the polar factor of the unnormalized
+        # degree-1 block, so the registered block is its symmetric factor.
+        raw = self._unaligned(4, seed=8)
+        out = SphericalHarmonicRegistration(
+            method="first_order", scale=False, align_parameter=False
+        ).fit_transform(raw)
+        S = self._degree1_xyz(out[0])
+        assert_allclose(S, S.T, atol=1e-12)
+        assert np.all(np.linalg.eigvalsh(S) > 0)
+
+    def test_turning_the_parameter_sphere_turns_the_output(self):
+        # The parameterization is kept: re-indexing the sphere by R turns the
+        # output by R in both domains (domain="coupled").
+        raw = self._unaligned(4, seed=11)
+        rot = sp.spatial.transform.Rotation.random(
+            random_state=np.random.default_rng(12)
+        ).as_matrix()
+        reg = SphericalHarmonicRegistration(
+            method="first_order", scale=False, align_parameter=False
+        )
+        turned = rotate_spharm_coeffs(raw, rot, domain="parameter")
+        assert_allclose(
+            reg.fit_transform(turned),
+            rotate_spharm_coeffs(reg.fit_transform(raw), rot, domain="coupled"),
+            atol=1e-10,
+        )
+
+    def test_flat_ellipsoid_raises(self):
+        # Every degree-1 column is long, but they span a plane only.
+        raw = self._raw_coeffs(2, seed=13)
+        mat = raw[0].reshape(3, -1)
+        mat[:, 3] = [1.0, 0.0, 0.0]  # image of the parameter x axis
+        mat[:, 1] = [0.0, 1.0, 0.0]  # y
+        mat[:, 2] = [1.0, 1.0, 0.0]  # z
+        with pytest.raises(ValueError, match="flat"):
             SphericalHarmonicRegistration(
                 method="first_order", align_parameter=False
-            ).fit_transform(raw)
+            ).fit_transform(mat.reshape(1, -1))
+
+    def test_canonical_form_report_tells_whether_the_input_was_aligned(
+        self, spharmpdm_flat
+    ):
+        # Turning the parameter sphere alone breaks the alignment; the check of
+        # the output says so, where a warning used to.
+        reg = SphericalHarmonicRegistration(method="first_order", align_parameter=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = reg.fit_transform(self._unaligned(2, seed=9))
+        assert canonical_form_report(reg, out).label.tolist() == ["coupled"]
+        # A SPHARM-PDM file is aligned up to its six decimals, which show in
+        # d_s (3e-5 for this file).
+        aligned = reg.fit_transform(spharmpdm_flat)
+        assert canonical_form_report(reg, aligned).label.tolist() == ["coupled"]
+        report = canonical_form_report(reg, aligned, tol=1e-4)
+        assert report.label.tolist() == ["canonical"]
 
     def test_left_handed_frame_raises(self, spharmpdm_flat):
         mirrored = rotate_spharm_coeffs(

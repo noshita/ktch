@@ -91,10 +91,27 @@ ellalign = SphericalHarmonicRegistration(
 This keeps the file's own choice among the eight sign patterns of the
 parameter sphere. It therefore agrees with `*_SPHARM_ellalign.coef` for
 near-symmetric shapes too, where the default may settle on a different,
-equally valid frame of the same shape. It warns when the degree-1 columns
-are not orthogonal, which means the parameter sphere was not aligned
-upstream; use the default in that case. See
-{doc}`../../explanation/harmonic` for the conventions.
+equally valid frame of the same shape. To confirm that the parameter
+sphere was aligned upstream, check the result with
+`canonical_form_report`:
+
+```{code-cell} ipython3
+from ktch.harmonic import canonical_form_report
+
+report = canonical_form_report(
+    SphericalHarmonicRegistration(), ellalign, atol=5e-7, tol=1e-5
+)
+print(report.label, report.d_s)
+```
+
+An aligned input gives `"canonical"`, and `"coupled"` means it was not
+aligned; use the default in that case. Two departures of an aligned file
+are not misalignment, and the two arguments take them: `atol` is the
+uncertainty of each coefficient, half the last of the file's six decimals,
+and `tol` allows for the precision of SPHARM-PDM's own alignment, about
+1e-6 relative. They show in `d_s`, the off-diagonal part of the registered
+degree-1 block; a parameter sphere that was not aligned gives a `d_s` well
+above both. See {doc}`../../explanation/harmonic` for the conventions.
 
 One convention differs: SPHARM-PDM's frame is ktch's turned by a half turn
 about z, a sign convention of its basis functions. The turn is the same

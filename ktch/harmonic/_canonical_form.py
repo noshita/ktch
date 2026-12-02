@@ -159,7 +159,9 @@ def canonical_form_report(estimator, coeffs, *, form="auto", tol=1e-10, atol=0.0
     - ``canonical``: :math:`Q = E` and :math:`S` diagonal with descending
       entries, the form ``first_order`` returns.
     - ``coupled``: :math:`Q = E` and :math:`S` not diagonal and descending.
-      One coupled operation takes the specimen to the canonical form.
+      One coupled operation takes the specimen to the canonical form. The
+      output of ``align_parameter=False`` is of this kind (canonical when
+      the input's parameterization is already aligned to its ellipse).
     - ``uncoupled``: :math:`Q \ne E`. No coupled operation takes the
       specimen to the canonical form. This is what a per-specimen
       codomain-only or parameter-only operation applied after registration

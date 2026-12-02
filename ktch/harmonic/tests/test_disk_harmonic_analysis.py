@@ -1,5 +1,8 @@
 """Tests for Disk Harmonic Analysis."""
 
+import math
+import warnings
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_almost_equal
@@ -15,6 +18,7 @@ from ktch.harmonic._disk_harmonic_analysis import (
     disk_harm,
     xy2polar,
 )
+from ktch.harmonic._elliptic_fourier_analysis import rotation_matrix_2d
 
 #
 #   Eigenvalue table
@@ -960,11 +964,6 @@ class TestDHARegistration:
         with pytest.raises(NotImplementedError, match="return_transform"):
             dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])
 
-    def test_align_parameter_false_not_implemented(self):
-        dha = DiskHarmonicAnalysis(n_harmonics=2, align_parameter=False)
-        with pytest.raises(NotImplementedError, match="align_parameter"):
-            dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])
-
     @pytest.mark.parametrize("registration", ["first_order", "moment"])
     def test_reflect_not_implemented(self, registration):
         dha = DiskHarmonicAnalysis(
@@ -972,6 +971,363 @@ class TestDHARegistration:
         )
         with pytest.raises(NotImplementedError, match="reflect"):
             dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])
+
+
+class TestDHAAlignParameterFalse:
+    """first_order with align_parameter=False keeps the disk parameterization.
+
+    The codomain is rotated by the polar factor of the unnormalized
+    first-order block M1 = [a_1^1 | a_1^{-1}]; every mode gets the same
+    rotation and scale, and the disk phase and direction are those of the
+    input.
+    """
+
+    N_MAX = 3
+    N_COEFFS = (N_MAX + 1) ** 2
+
+    @staticmethod
+    def _idx(n, m):
+        return n * n + n + m
+
+    @classmethod
+    def _dha(cls, n_dim, registration="first_order", **kwargs):
+        kwargs.setdefault("align_parameter", False)
+        return DiskHarmonicAnalysis(
+            n_harmonics=cls.N_MAX, n_dim=n_dim, registration=registration, **kwargs
+        )
+
+    @classmethod
+    def _coef(cls, X, r_theta, n_dim, **kwargs):
+        out = cls._dha(n_dim, **kwargs).fit_transform([X], r_theta=[r_theta])
+        return np.asarray(out)[0].reshape(n_dim, cls.N_COEFFS)
+
+    @classmethod
+    def _raw(cls, X, r_theta, n_dim):
+        return cls._coef(X, r_theta, n_dim, registration=None)
+
+    @classmethod
+    def _m1(cls, coef):
+        return coef[:, [cls._idx(1, 1), cls._idx(1, -1)]]
+
+    @classmethod
+    def _counterclockwise(cls, X, r_theta):
+        """``r_theta`` with theta reversed if the 2D disk runs clockwise."""
+        if np.linalg.det(cls._m1(cls._raw(X, r_theta, 2))) > 0:
+            return r_theta
+        flipped = r_theta.copy()
+        flipped[:, 1] = -r_theta[:, 1]
+        return flipped
+
+    @classmethod
+    def _sine_signs(cls):
+        """-1 on the sine modes (m < 0), +1 elsewhere: the action of theta -> -theta."""
+        return np.array(
+            [
+                -1.0 if m < 0 else 1.0
+                for n in range(cls.N_MAX + 1)
+                for m in range(-n, n + 1)
+            ]
+        )
+
+    @classmethod
+    def _rotate_disk(cls, coef, alpha, P):
+        """``P`` on the codomain, and the disk turned by ``alpha`` (theta -> theta + alpha).
+
+        A mode of order m > 0 with block B = [cos | sin] becomes
+        ``B R(-m alpha)``; the m = 0 modes do not change.
+        """
+        out = P @ coef
+        for n in range(1, cls.N_MAX + 1):
+            for m in range(1, n + 1):
+                cols = [cls._idx(n, m), cls._idx(n, -m)]
+                out[:, cols] = out[:, cols] @ rotation_matrix_2d(-m * alpha)
+        return out
+
+    @staticmethod
+    def _about_z(alpha):
+        P = np.eye(3)
+        P[:2, :2] = rotation_matrix_2d(alpha)
+        return P
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize(
+        "scale, scale_method", [(True, "semi_major_axis"), (True, None), (False, None)]
+    )
+    def test_every_mode_gets_one_rotation_and_scale(self, n_dim, scale, scale_method):
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, n_dim, seed=21)
+        raw = self._raw(X, r_theta, n_dim)
+        out = self._coef(X, r_theta, n_dim, scale=scale, scale_method=scale_method)
+        sigma = np.linalg.svd(self._m1(raw), compute_uv=False)
+        if not scale:
+            s = 1.0
+        elif scale_method == "semi_major_axis":
+            s = sigma[0]
+        else:  # the default, "ellipse_area"
+            s = np.sqrt(np.pi * sigma[0] * sigma[1])
+        A, B = raw[:, 1:], s * out[:, 1:]
+        u, _, vt = np.linalg.svd(B @ A.T)
+        R = u @ vt  # the rotation that best maps A to B
+        assert np.linalg.det(R) == pytest.approx(1.0)
+        assert_allclose(B, R @ A, atol=1e-10)
+        assert_allclose(out[:, 0], 0.0)
+
+    def test_first_order_block_is_symmetric_positive_definite_2d(self):
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, 2, seed=22)
+        flipped = r_theta.copy()
+        flipped[:, 1] = -r_theta[:, 1]
+        for rt in (r_theta, flipped):
+            direction = np.sign(np.linalg.det(self._m1(self._raw(X, rt, 2))))
+            S = self._m1(self._coef(X, rt, 2)) @ np.diag([1.0, direction])
+            assert_allclose(S, S.T, atol=1e-12)
+            assert np.all(np.linalg.eigvalsh(S) > 0)
+
+    def test_first_order_columns_go_to_the_xy_plane_3d(self):
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, 3, seed=23)
+        m1 = self._m1(self._coef(X, r_theta, 3))
+        assert_allclose(m1[2], 0.0, atol=1e-12)
+        S = m1[:2]
+        assert_allclose(S, S.T, atol=1e-12)
+        assert np.all(np.linalg.eigvalsh(S) > 0)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_invariant_to_rotation_translation_and_scale(self, n_dim):
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, n_dim, seed=24)
+        rng = np.random.default_rng(25)
+        Q, _ = np.linalg.qr(rng.standard_normal((n_dim, n_dim)))
+        if np.linalg.det(Q) < 0:
+            Q[:, 0] = -Q[:, 0]
+        Y = 1.7 * X @ Q.T + rng.standard_normal(n_dim)
+        assert_allclose(
+            self._coef(Y, r_theta, n_dim), self._coef(X, r_theta, n_dim), atol=1e-10
+        )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_turning_the_disk_turns_the_output(self, n_dim):
+        # The disk phase is kept: theta -> theta + alpha turns every mode of
+        # order m by R(-m alpha), and the codomain by alpha (in 3D about z).
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, n_dim, seed=26)
+        if n_dim == 2:
+            r_theta = self._counterclockwise(X, r_theta)
+        alpha = 0.7
+        turned = r_theta.copy()
+        turned[:, 1] = r_theta[:, 1] + alpha
+        P = rotation_matrix_2d(alpha) if n_dim == 2 else self._about_z(alpha)
+        out = self._coef(X, r_theta, n_dim)
+        assert_allclose(
+            self._coef(X, turned, n_dim),
+            self._rotate_disk(out, alpha, P),
+            atol=1e-10,
+        )
+
+    def test_reversed_disk_keeps_its_direction_2d(self):
+        # theta -> -theta reverses the signs of the sine modes and nothing
+        # else: the codomain rotation is the same.
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, 2, seed=27)
+        flipped = r_theta.copy()
+        flipped[:, 1] = -r_theta[:, 1]
+        assert_allclose(
+            self._coef(X, flipped, 2),
+            self._coef(X, r_theta, 2) * self._sine_signs(),
+            atol=1e-10,
+        )
+
+    def test_reversed_disk_turns_the_surface_over_3d(self):
+        # In 3D the same reversal also turns the surface over: the codomain
+        # rotation changes by diag(1, -1, -1).
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, 3, seed=28)
+        flipped = r_theta.copy()
+        flipped[:, 1] = -r_theta[:, 1]
+        assert_allclose(
+            self._coef(X, flipped, 3),
+            np.diag([1.0, -1.0, -1.0])
+            @ (self._coef(X, r_theta, 3) * self._sine_signs()),
+            atol=1e-10,
+        )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_idempotent(self, n_dim):
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 400, n_dim, seed=29)
+        out = self._coef(X, r_theta, n_dim)
+        B = _disk_harm_basis_matrix(self.N_MAX, r_theta[:, 0], r_theta[:, 1])
+        assert_allclose(self._coef(B @ out.T, r_theta, n_dim), out, atol=1e-12)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_segment_raises(self, n_dim):
+        coef = np.zeros((n_dim, self.N_COEFFS))
+        coef[0, self._idx(1, 1)] = 1.0
+        coef[0, self._idx(1, -1)] = 0.5  # both columns on the x axis
+        _, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 200, n_dim, seed=30)
+        B = _disk_harm_basis_matrix(self.N_MAX, r_theta[:, 0], r_theta[:, 1])
+        with pytest.raises(ValueError, match="segment"):
+            self._dha(n_dim).fit_transform([B @ coef.T], r_theta=[r_theta])
+
+    def _two_directions(self, n_dim, n_reversed):
+        """Three samples of one shape, ``n_reversed`` of them with theta -> -theta.
+
+        In 2D the others are counter-clockwise.
+        """
+        X, r_theta, _ = _generate_synthetic_surface(self.N_MAX, 300, n_dim, seed=31)
+        if n_dim == 2:
+            r_theta = self._counterclockwise(X, r_theta)
+        flipped = r_theta.copy()
+        flipped[:, 1] = -r_theta[:, 1]
+        r_thetas = [flipped] * n_reversed + [r_theta] * (3 - n_reversed)
+        return [X] * 3, r_thetas
+
+    def test_mixed_directions_warn_once(self):
+        X, r_thetas = self._two_directions(2, 1)
+        with pytest.warns(
+            UserWarning, match="2 counter-clockwise, 1 clockwise"
+        ) as record:
+            self._dha(2).transform(X, r_theta=r_thetas)
+        assert len(record) == 1
+        assert "theta -> -theta" in str(record[0].message)
+        # The warning points at the caller, through fit_transform too.
+        assert record[0].filename == __file__
+        with pytest.warns(UserWarning, match="both directions") as record:
+            self._dha(2).fit_transform(X, r_theta=r_thetas)
+        assert record[0].filename == __file__
+
+    @pytest.mark.parametrize(
+        "n_dim, align_parameter, n_reversed",
+        [(2, False, 3), (2, True, 1), (3, False, 1)],
+    )
+    def test_one_direction_aligned_or_3d_is_quiet(
+        self, n_dim, align_parameter, n_reversed
+    ):
+        X, r_thetas = self._two_directions(n_dim, n_reversed)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            self._dha(n_dim, align_parameter=align_parameter).transform(
+                X, r_theta=r_thetas
+            )
+
+
+class TestDHAImageDistance:
+    """DHA outputs compared by their images, independently of the parameterization.
+
+    Two outputs that differ by a disk operation have different coefficients
+    but the same image. The image of each output is sampled at the vertices
+    of a disk mesh, and the distance is the larger of the two largest
+    distances from the vertices of one image to the other image, over the size
+    of the images. For a disk map that does not fold, the image of the disk
+    is the region bounded by the image of the outer ring of the mesh (the
+    union of the image triangles), which is what the distance is measured to.
+
+    The distance comes from the chords of the outer ring: it shrinks as
+    ``dtheta_n^2 phi_n (1 - phi_n)``, with ``dtheta_n = 2 pi / (6 n + 1)`` the
+    spacing of the outer ring of mesh ``n`` and ``phi_n`` the share of that
+    spacing by which the disk operation moves its nodes.
+    """
+
+    N_MAX = 3
+    GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
+    LEVELS = (8, 16, 32)
+
+    @classmethod
+    def _mesh(cls, n_rings):
+        """Rings r = k / n with 6k + 1 nodes, ring k turned by k golden angles.
+
+        Only the identity maps the vertex set to itself, so no disk operation
+        gives exactly zero.
+        """
+        r, theta = [0.0], [0.0]
+        for k in range(1, n_rings + 1):
+            m = 6 * k + 1
+            r += [k / n_rings] * m
+            theta += list(2 * np.pi * np.arange(m) / m + k * cls.GOLDEN_ANGLE)
+        return np.array(r), np.mod(np.array(theta), 2 * np.pi)
+
+    @classmethod
+    def _image(cls, coef, n_rings, P):
+        r, theta = cls._mesh(n_rings)
+        vertices = _disk_harm_basis_matrix(cls.N_MAX, r, theta) @ coef.T @ P.T
+        return vertices, vertices[-(6 * n_rings + 1) :]  # all, and the outer ring
+
+    @staticmethod
+    def _distance_to_region(points, polygon):
+        """Distance from each point to the region bounded by ``polygon`` (0 inside)."""
+        a, b = polygon, np.roll(polygon, -1, axis=0)
+        ab = b - a
+        ap = points[:, None, :] - a[None]
+        t = np.clip(np.einsum("ijk,jk->ij", ap, ab) / np.sum(ab * ab, axis=1), 0, 1)
+        to_edges = np.linalg.norm(ap - t[..., None] * ab[None], axis=2).min(axis=1)
+        py = points[:, 1][:, None]
+        crosses = (a[:, 1] > py) != (b[:, 1] > py)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x_cross = a[:, 0] + (py - a[:, 1]) * ab[:, 0] / ab[:, 1]
+        inside = np.sum(crosses & (points[:, 0][:, None] < x_cross), axis=1) % 2 == 1
+        return np.where(inside, 0.0, to_edges)
+
+    @staticmethod
+    def _area(polygon):
+        x, y = polygon[:, 0], polygon[:, 1]
+        return 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
+
+    @classmethod
+    def _image_distance(cls, coef_a, coef_b, n_rings, P=np.eye(2)):
+        """The distance between the images of ``coef_a`` and ``P`` applied to ``coef_b``."""
+        va, pa = cls._image(coef_a, n_rings, np.eye(2))
+        vb, pb = cls._image(coef_b, n_rings, P)
+        d = max(
+            cls._distance_to_region(va, pb).max(), cls._distance_to_region(vb, pa).max()
+        )
+        return d / math.sqrt(0.5 * (cls._area(pa) + cls._area(pb)))
+
+    @classmethod
+    def _registered(cls):
+        """align_parameter=False outputs of a disk map that does not fold.
+
+        The map is an ellipse in the (1, +-1) modes with the other modes at
+        0.005, small enough that det J > 0 on the open disk. Returns the output of the sample,
+        of the disk turned by ``alpha`` and of the reversed disk, and
+        ``alpha``.
+        """
+        n_coeffs = (cls.N_MAX + 1) ** 2
+        coef = 0.005 * np.random.default_rng(0).standard_normal((2, n_coeffs))
+        coef[:, 3] = [1.0, 0.0]  # (n, m) = (1, 1)
+        coef[:, 1] = [0.0, 0.6]  # (1, -1)
+        rng = np.random.default_rng(1)
+        r = np.sqrt(rng.uniform(0, 1, 400))
+        theta = rng.uniform(0, 2 * np.pi, 400)
+        X = _disk_harm_basis_matrix(cls.N_MAX, r, theta) @ coef.T
+        alpha = 0.7
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=cls.N_MAX, n_dim=2, align_parameter=False
+        )
+
+        def out(th):
+            rt = np.column_stack([r, th])
+            return np.asarray(dha.fit_transform([X], r_theta=[rt]))[0].reshape(2, -1)
+
+        return out(theta), out(theta + alpha), out(-theta), alpha
+
+    @pytest.mark.parametrize("operation", ["rotation", "reversal"])
+    def test_same_image_converges_as_h_squared(self, operation):
+        out, turned, reversed_, alpha = self._registered()
+        if operation == "rotation":
+            # The codomain turns with the disk (TestDHAAlignParameterFalse).
+            other, P = turned, rotation_matrix_2d(alpha)
+        else:
+            other, P = reversed_, np.eye(2)
+
+        normalized = []
+        for n in self.LEVELS:
+            spacing = 2 * np.pi / (6 * n + 1)
+            if operation == "rotation":
+                phi = (alpha / spacing) % 1.0
+            else:  # theta -> -theta moves the outer nodes by -2 n golden angles
+                phi = (-2 * n * self.GOLDEN_ANGLE / spacing) % 1.0
+            d = self._image_distance(other, out, n, P)
+            assert d < 2e-3
+            normalized.append(d / (spacing**2 * phi * (1 - phi)))
+        assert max(normalized) / min(normalized) - 1 <= 0.01
+
+    def test_different_images_are_far(self):
+        # Without the codomain rotation, the turned disk's output is a
+        # different image.
+        out, turned, _, _ = self._registered()
+        assert self._image_distance(turned, out, self.LEVELS[0]) > 0.1
 
 
 #
@@ -1060,8 +1416,9 @@ def test_dha_pipeline_set_output_pandas():
 class TestDHANegligibleFirstOrder:
     """The first-order modes are read as zero relative to the whole shape."""
 
+    @pytest.mark.parametrize("align_parameter", [True, False])
     @pytest.mark.parametrize("n_dim", [2, 3])
-    def test_the_reading_does_not_depend_on_the_units(self, n_dim):
+    def test_the_reading_does_not_depend_on_the_units(self, n_dim, align_parameter):
         # An absolute 1e-12 rejected a shape of size 1e-13 that is no
         # different from one of size 1.
         rng = np.random.default_rng(1)
@@ -1073,22 +1430,31 @@ class TestDHANegligibleFirstOrder:
         coef[1, 1] = 1.7
         X = _disk_harm_basis_matrix(4, r, theta) @ coef.T
         dha = DiskHarmonicAnalysis(
-            n_harmonics=4, n_dim=n_dim, registration="first_order"
+            n_harmonics=4,
+            n_dim=n_dim,
+            registration="first_order",
+            align_parameter=align_parameter,
         )
         ref = dha.fit_transform([X], r_theta=[np.c_[r, theta]])
         for factor in (1e-13, 1e8):
             out = dha.fit_transform([X * factor], r_theta=[np.c_[r, theta]])
             assert_allclose(out, ref, atol=1e-12)
 
-    def test_vanishing_first_order_modes_raise(self):
+    @pytest.mark.parametrize("align_parameter", [True, False])
+    def test_vanishing_first_order_modes_raise(self, align_parameter):
         rng = np.random.default_rng(2)
         r = np.sqrt(rng.uniform(0, 1, 400))
         theta = rng.uniform(0, 2 * np.pi, 400)
         coef = rng.standard_normal((3, 25)) * 0.1
         coef[:, :4] = 0.0  # no constant and no first-order modes
         X = _disk_harm_basis_matrix(4, r, theta) @ coef.T
-        dha = DiskHarmonicAnalysis(n_harmonics=4, n_dim=3, registration="first_order")
-        with pytest.raises(ValueError, match="negligible"):
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=4,
+            n_dim=3,
+            registration="first_order",
+            align_parameter=align_parameter,
+        )
+        with pytest.raises(ValueError, match="Degenerate"):
             dha.fit_transform([X], r_theta=[np.c_[r, theta]])
 
     def test_the_error_names_the_sample(self):
