@@ -33,17 +33,17 @@ from sklearn.base import (
 from sklearn.utils.parallel import Parallel, delayed
 
 from ._registration import (
+    _DEGREE1_RATIO_TOL,
     _BaseHarmonicRegistration,
+    call_for_sample,
     infer_l_max,
     moment_register,
+    negligible_size,
     validate_registration,
 )
 
 # Tolerance for detecting pole singularity in xyz2spherical.
 _POLE_TOL = 1e-12
-
-# Tolerance for a degenerate first-order ellipsoid (near-zero semi-major axis).
-_FIRST_ORDER_TOL = 1e-12
 
 # Tolerance below which a principal-axis skewness is treated as zero.
 _SKEW_TOL = 1e-9
@@ -102,6 +102,8 @@ class SphericalHarmonicAnalysis(
         ``"ellipsoid_volume"``, ``"centroid_size"``, or ``None``. ``None``
         resolves to the method default (``"first_order"``:
         ``"semi_major_axis"``; ``"moment"``: ``"centroid_size"``).
+        ``"ellipsoid_volume"`` raises ``ValueError`` for a sample whose
+        first-order ellipsoid is flat, which has no volume.
     align_parameter : bool, default=True
         Whether ``"first_order"`` rotates the parameter sphere (SO(3)) as well
         as the codomain. ``False`` rotates the codomain only and keeps the
@@ -376,7 +378,7 @@ class SphericalHarmonicAnalysis(
 
         X_transformed = np.stack(
             Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(self._transform_single)(X_[i], theta_phi[i])
+                delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
                 for i in range(len(X_))
             )
         )
@@ -522,6 +524,8 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     scale_method : {None, "semi_major_axis", "ellipsoid_volume"}, default=None
         Size measure when ``scale=True``. ``None`` resolves to the method
         default (``"first_order"``: ``"semi_major_axis"``).
+        ``"ellipsoid_volume"`` raises ``ValueError`` for a sample whose
+        first-order ellipsoid is flat, which has no volume.
     align_parameter : bool, default=True
         Whether ``"first_order"`` rotates the parameter sphere as well as the
         codomain. ``False`` rotates the codomain only and keeps the
@@ -646,10 +650,10 @@ def _first_order_register_coef(
     m1_xyz = mat[:, [1, 2, 3]][:, [2, 0, 1]]  # columns x, y, z
 
     u_mat, sig, wt = np.linalg.svd(m1_xyz)  # m1_xyz = u_mat @ diag(sig) @ wt
-    if sig[0] < _FIRST_ORDER_TOL:
+    if sig[0] <= negligible_size(mat[:, 1:]):
         raise ValueError(
-            "Degenerate first-order ellipsoid (near-zero semi-major axis); "
-            "cannot register. Use registration='moment' or None."
+            "Degenerate first-order ellipsoid (negligible against the higher "
+            "degrees); cannot register. Use registration='moment' or None."
         )
 
     if align_parameter:
@@ -676,12 +680,21 @@ def _first_order_register_coef(
         # Codomain only: the parameterization is kept as given and each
         # parameter axis is sent to the codomain axis of the same name.
         rotated = mat.T
-        rot = _codomain_frame_from_degree1(m1_xyz, reflect=reflect)
+        rot = _codomain_frame_from_degree1(
+            m1_xyz, reflect=reflect, size_tol=negligible_size(mat[:, 1:])
+        )
 
     # Codomain rotation + scale + translation removal.
     if scale:
         sm = scale_method or "semi_major_axis"
         if sm == "ellipsoid_volume":
+            if sig[2] <= _DEGREE1_RATIO_TOL * sig[0]:
+                raise ValueError(
+                    f"Degenerate first-order ellipsoid (semi-axis ratio "
+                    f"{sig[2] / sig[0]:.2e} <= {_DEGREE1_RATIO_TOL:.0e}): its "
+                    "volume is zero, so scale_method='ellipsoid_volume' cannot "
+                    "scale it. Use scale_method='semi_major_axis'."
+                )
             # The divisor must be a length, as semi_major_axis is; dividing by
             # a volume would leave a residual size dependence.
             s = ((4.0 / 3.0) * np.pi * sig[0] * sig[1] * sig[2]) ** (1.0 / 3.0)
@@ -695,7 +708,7 @@ def _first_order_register_coef(
     return out.ravel()
 
 
-def _codomain_frame_from_degree1(m1_xyz, *, reflect):
+def _codomain_frame_from_degree1(m1_xyz, *, reflect, size_tol=0.0):
     """Codomain rotation sending the degree-1 columns to the codomain axes.
 
     The rows of the result are, as nearly as a rotation allows, the
@@ -714,6 +727,9 @@ def _codomain_frame_from_degree1(m1_xyz, *, reflect):
         applied as-is, removing chirality. If ``False`` such input raises,
         because a proper rotation cannot be reached without touching the
         parameter sphere.
+    size_tol : float, default=0.0
+        Length at or below which a column is read as zero
+        (:func:`~ktch.harmonic._registration.negligible_size`).
 
     Returns
     -------
@@ -721,7 +737,7 @@ def _codomain_frame_from_degree1(m1_xyz, *, reflect):
         Orthogonal matrix to apply to the codomain.
     """
     norms = np.linalg.norm(m1_xyz, axis=0)
-    if np.any(norms < _FIRST_ORDER_TOL):
+    if np.any(norms <= size_tol):
         raise ValueError(
             "Degenerate first-order ellipsoid (a parameter axis maps to a "
             "near-zero vector); cannot register with align_parameter=False."

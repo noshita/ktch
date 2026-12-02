@@ -1839,3 +1839,64 @@ def _expected_failed_checks(estimator):
 )
 def test_sklearn_estimator_checks(estimator, check):
     check(estimator)
+
+
+class TestNegligibleDegree1:
+    """The degree-1 block is read as zero relative to the whole shape."""
+
+    @pytest.mark.parametrize("align_parameter", [True, False])
+    def test_the_reading_does_not_depend_on_the_units(self, align_parameter):
+        rng = np.random.default_rng(1)
+        mat = rng.standard_normal((3, 25)) * 0.1
+        mat[:, [3, 1, 2]] = np.diag([3.0, 2.0, 1.0])
+        reg = SphericalHarmonicRegistration(
+            method="first_order", align_parameter=align_parameter
+        )
+        ref = reg.fit_transform(mat.ravel()[None])
+        for factor in (1e-13, 1e8):
+            out = reg.fit_transform(mat.ravel()[None] * factor)
+            # Up to the signs of the axes, which the third moment of the
+            # surface chooses against an absolute threshold.
+            assert_allclose(np.abs(out), np.abs(ref), atol=1e-12)
+
+    def test_vanishing_degree1_raises(self):
+        rng = np.random.default_rng(2)
+        mat = rng.standard_normal((3, 25)) * 0.1
+        mat[:, :4] = 0.0  # no constant and no degree-1 terms
+        reg = SphericalHarmonicRegistration(method="first_order")
+        with pytest.raises(ValueError, match="negligible"):
+            reg.fit_transform(mat.ravel()[None])
+
+    def test_the_registration_error_names_the_sample(self):
+        mat = np.random.default_rng(2).standard_normal((2, 3, 25)) * 0.1
+        mat[1, :, :4] = 0.0
+        reg = SphericalHarmonicRegistration(method="first_order")
+        with pytest.raises(ValueError, match=r"^Sample 1: Degenerate"):
+            reg.fit_transform(mat.reshape(2, -1))
+
+    def test_the_analysis_error_names_the_sample(self):
+        X, theta_phi = _sphere_batch(2, 2)
+        coef = np.random.default_rng(3).standard_normal((9, 3))
+        coef[:4] = 0.0  # no constant and no degree-1 terms
+        theta, phi = theta_phi[1].T
+        X[1] = _real_sph_harm_basis_matrix(2, theta, phi) @ coef
+        sha = SphericalHarmonicAnalysis(n_harmonics=2, registration="first_order")
+        with pytest.raises(ValueError, match=r"^Sample 1: Degenerate"):
+            sha.fit_transform(X, theta_phi=theta_phi)
+
+
+class TestFlatFirstOrderEllipsoid:
+    """A first-order ellipsoid with a zero semi-axis has no volume."""
+
+    def test_cannot_be_scaled_by_its_volume(self):
+        rng = np.random.default_rng(13)
+        mat = 0.1 * rng.standard_normal((3, 9))  # l_max = 2
+        mat[:, 3] = [1.0, 0.0, 0.0]
+        mat[:, 1] = [0.0, 1.0, 0.0]
+        mat[:, 2] = [1.0, 1.0, 0.0]
+        with pytest.raises(ValueError, match="its volume is zero"):
+            SphericalHarmonicRegistration(
+                method="first_order", scale_method="ellipsoid_volume"
+            ).fit_transform(mat.reshape(1, -1))
+        ok = SphericalHarmonicRegistration(method="first_order")
+        assert np.all(np.isfinite(ok.fit_transform(mat.reshape(1, -1))))

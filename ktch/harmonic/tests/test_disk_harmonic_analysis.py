@@ -1052,3 +1052,82 @@ def test_dha_pipeline_set_output_pandas():
         result = pipe.fit_transform(X, r_theta=r_theta)
         assert isinstance(result, pd.DataFrame)
         assert result.shape == (4, 2)
+
+
+class TestDHANegligibleFirstOrder:
+    """The first-order modes are read as zero relative to the whole shape."""
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_the_reading_does_not_depend_on_the_units(self, n_dim):
+        # An absolute 1e-12 rejected a shape of size 1e-13 that is no
+        # different from one of size 1.
+        rng = np.random.default_rng(1)
+        r = np.sqrt(rng.uniform(0, 1, 400))
+        theta = rng.uniform(0, 2 * np.pi, 400)
+        coef = rng.standard_normal((n_dim, 25)) * 0.1
+        coef[:, 0] = 0.0
+        coef[0, 3] = 3.0
+        coef[1, 1] = 1.7
+        X = _disk_harm_basis_matrix(4, r, theta) @ coef.T
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=4, n_dim=n_dim, registration="first_order"
+        )
+        ref = dha.fit_transform([X], r_theta=[np.c_[r, theta]])
+        for factor in (1e-13, 1e8):
+            out = dha.fit_transform([X * factor], r_theta=[np.c_[r, theta]])
+            assert_allclose(out, ref, atol=1e-12)
+
+    def test_vanishing_first_order_modes_raise(self):
+        rng = np.random.default_rng(2)
+        r = np.sqrt(rng.uniform(0, 1, 400))
+        theta = rng.uniform(0, 2 * np.pi, 400)
+        coef = rng.standard_normal((3, 25)) * 0.1
+        coef[:, :4] = 0.0  # no constant and no first-order modes
+        X = _disk_harm_basis_matrix(4, r, theta) @ coef.T
+        dha = DiskHarmonicAnalysis(n_harmonics=4, n_dim=3, registration="first_order")
+        with pytest.raises(ValueError, match="negligible"):
+            dha.fit_transform([X], r_theta=[np.c_[r, theta]])
+
+    def test_the_error_names_the_sample(self):
+        rng = np.random.default_rng(2)
+        r = np.sqrt(rng.uniform(0, 1, 400))
+        theta = rng.uniform(0, 2 * np.pi, 400)
+        coef = rng.standard_normal((3, 25)) * 0.1
+        regular = _disk_harm_basis_matrix(4, r, theta) @ coef.T
+        coef[:, :4] = 0.0
+        vanishing = _disk_harm_basis_matrix(4, r, theta) @ coef.T
+        dha = DiskHarmonicAnalysis(n_harmonics=4, n_dim=3, registration="first_order")
+        with pytest.raises(ValueError, match=r"^Sample 1: Degenerate"):
+            dha.fit_transform([regular, vanishing], r_theta=[np.c_[r, theta]] * 2)
+
+
+class TestDHASegmentFirstOrder:
+    """A first-order ellipse that is a segment (b <= 1e-12 a)."""
+
+    @staticmethod
+    def _segment_surface(n_dim, seed):
+        """A disk surface whose first-order ellipse is a segment."""
+        rng = np.random.default_rng(seed)
+        r = np.sqrt(rng.uniform(0, 1, 400))
+        theta = rng.uniform(0, 2 * np.pi, 400)
+        coef = rng.standard_normal((n_dim, 25)) * 0.3
+        coef[:, 0] = 0.0
+        coef[:, 3] = rng.standard_normal(n_dim)  # (1, 1)
+        coef[:, 1] = 0.5 * coef[:, 3]  # (1, -1) on the same line
+        return _disk_harm_basis_matrix(4, r, theta) @ coef.T, r, theta
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_a_segment_cannot_be_scaled_by_its_area(self, n_dim):
+        X, r, theta = self._segment_surface(n_dim, seed=3)
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=4, n_dim=n_dim, registration="first_order"
+        )
+        with pytest.raises(ValueError, match="its area is zero"):
+            dha.fit_transform([X], r_theta=[np.c_[r, theta]])
+        ok = DiskHarmonicAnalysis(
+            n_harmonics=4,
+            n_dim=n_dim,
+            registration="first_order",
+            scale_method="semi_major_axis",
+        )
+        assert np.all(np.isfinite(ok.fit_transform([X], r_theta=[np.c_[r, theta]])))

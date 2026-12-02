@@ -30,11 +30,14 @@ from sklearn.base import (
 )
 from sklearn.utils.parallel import Parallel, delayed
 
-from ._elliptic_fourier_analysis import rotation_matrix_2d
-from ._registration import moment_register, validate_registration
-
-# Tolerance for a degenerate first-order ellipse (near-zero semi-major axis).
-_FIRST_ORDER_TOL = 1e-12
+from ._elliptic_fourier_analysis import _zero_area_message, rotation_matrix_2d
+from ._registration import (
+    _DEGREE1_RATIO_TOL,
+    call_for_sample,
+    moment_register,
+    negligible_size,
+    validate_registration,
+)
 
 
 class DiskHarmonicAnalysis(
@@ -71,6 +74,8 @@ class DiskHarmonicAnalysis(
         ``"semi_major_axis"`` / ``"ellipse_area"`` require
         ``registration="first_order"``; ``"centroid_size"`` requires
         ``registration="moment"``.
+        ``"ellipse_area"`` raises ``ValueError`` for a sample whose
+        first-order ellipse is a segment, which has no area.
     align_parameter : bool, default=True
         Parameter-domain (disk phase) alignment. ``"first_order"`` always
         applies it; ``align_parameter=False`` is not yet implemented and raises
@@ -238,11 +243,16 @@ class DiskHarmonicAnalysis(
         cos_col = mat[:, _idx(1, 1)]  # m=+1 -> cos(theta)
         sin_col = mat[:, _idx(1, -1)]  # m=-1 -> sin(theta)
 
-        omega_inv, theta0, a, b = _first_order_frame(cos_col, sin_col)
+        omega_inv, theta0, a, b = _first_order_frame(
+            cos_col,
+            sin_col,
+            size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1)),
+        )
         if omega_inv is None:
             raise ValueError(
-                "Degenerate first-order ellipse (near-zero semi-major axis); "
-                "cannot register. Use registration='moment' or None."
+                "Degenerate first-order ellipse (negligible against the "
+                "higher-order modes); cannot register. Use "
+                "registration='moment' or None."
             )
 
         # Scale factor.
@@ -251,6 +261,8 @@ class DiskHarmonicAnalysis(
             if scale_method == "semi_major_axis":
                 s = a
             else:  # "ellipse_area"
+                if b <= _DEGREE1_RATIO_TOL * a:
+                    raise ValueError(_zero_area_message(b / a))
                 s = np.sqrt(np.pi * a * b)
         else:
             s = 1.0
@@ -403,7 +415,7 @@ class DiskHarmonicAnalysis(
 
         X_transformed = np.stack(
             Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(self._transform_single)(X_[i], r_theta[i])
+                delayed(call_for_sample)(i, self._transform_single, X_[i], r_theta[i])
                 for i in range(len(X_))
             )
         )
@@ -616,14 +628,17 @@ def _axis_prefixes(n_dim: int) -> list[str]:
     return [f"c{d}" for d in range(n_dim)]
 
 
-def _first_order_frame(cos_col, sin_col):
+def _first_order_frame(cos_col, sin_col, size_tol=0.0):
     """Codomain rotation, raw phase, and semi-axes of the first-order ellipse.
 
     The first-order ellipse is ``C [cos θ; sin θ]`` with ``C = [cos_col |
     sin_col]`` (``cos_col`` = ``m=+1`` cosine mode, ``sin_col`` = ``m=-1`` sine
     mode; ``n_dim`` = 2 or 3). The raw phase ``theta0`` (un-wrapped, so that
     ``m·theta0`` is correct for every order) orthogonalizes the columns; the
-    major/minor axis vectors then give the codomain frame.
+    major/minor axis vectors then give the codomain frame. A semi-major axis
+    at or below ``size_tol`` (:func:`~ktch.harmonic._registration.negligible_size`)
+    gives no frame; a semi-minor axis at or below ``_DEGREE1_RATIO_TOL`` times
+    the semi-major one (a segment) is completed from the major axis.
 
     Returns
     -------
@@ -657,7 +672,7 @@ def _first_order_frame(cos_col, sin_col):
 
     a = float(np.linalg.norm(m1))
     b = float(np.linalg.norm(m2))
-    if a < _FIRST_ORDER_TOL:
+    if a <= size_tol:
         return None, theta0, a, b
 
     e0 = m1 / a
@@ -665,7 +680,7 @@ def _first_order_frame(cos_col, sin_col):
         e1 = np.array([-e0[1], e0[0]])  # proper-rotation perpendicular
         omega = np.column_stack([e0, e1])
     elif n_dim == 3:
-        if b > _FIRST_ORDER_TOL:
+        if b > _DEGREE1_RATIO_TOL * a:
             e1 = m2 / b
         else:
             ref = (

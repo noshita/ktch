@@ -45,6 +45,38 @@ _RESERVED_REGISTRATIONS = {"landmark", "rotational_match"}
 _VALID_REGISTRATIONS = {None, "first_order", "moment"} | _RESERVED_REGISTRATIONS
 
 
+def call_for_sample(index, func, *args):
+    """Call ``func(*args)`` for the sample at ``index``.
+
+    A ``ValueError`` is raised again with the index in front, so that a call
+    over many samples says which one it stopped on.
+    """
+    try:
+        return func(*args)
+    except ValueError as err:
+        raise ValueError(f"Sample {index}: {err}") from err
+
+
+def negligible_size(nonconstant):
+    """The size at or below which a first-order block is read as zero.
+
+    It is ``_DEGREE1_RATIO_TOL`` times the Frobenius norm of the shape's
+    non-constant coefficients: relative to the shape, so that the reading
+    does not depend on the units, and zero, so that nothing is negligible,
+    only for a shape whose coefficients are all zero.
+
+    Parameters
+    ----------
+    nonconstant : array-like
+        The non-constant coefficients of one shape, in any layout.
+
+    Returns
+    -------
+    float
+    """
+    return _DEGREE1_RATIO_TOL * float(np.linalg.norm(nonconstant))
+
+
 def infer_l_max(n_features, n_dim):
     """Infer ``l_max`` from the width of a flat coefficient vector.
 
@@ -426,7 +458,8 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         check_is_fitted(self)
         X = validate_data(self, X, dtype="float64", reset=False)
         registered = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-            delayed(self._register_single)(row) for row in X
+            delayed(call_for_sample)(i, self._register_single, row)
+            for i, row in enumerate(X)
         )
         return np.stack(registered)
 

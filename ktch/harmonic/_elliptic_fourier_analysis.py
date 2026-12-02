@@ -26,7 +26,12 @@ from sklearn.base import (
 )
 from sklearn.utils.parallel import Parallel, delayed
 
-from ._registration import _DEGREE1_RATIO_TOL, moment_register
+from ._registration import (
+    _DEGREE1_RATIO_TOL,
+    call_for_sample,
+    moment_register,
+    negligible_size,
+)
 
 # Tolerance for detecting degenerate (near-zero) geometric quantities
 # (arc length, semi-axes, phase-angle denominator).
@@ -80,6 +85,8 @@ class EllipticFourierAnalysis(
         ``"semi_major_axis"`` and ``"ellipse_area"`` require
         ``registration="first_order"``; ``"centroid_size"`` requires
         ``registration="moment"``.
+        ``"ellipse_area"`` raises ``ValueError`` for a sample whose
+        first-order ellipse is a segment, which has no area.
     align_parameter : bool, default=True
         Whether to align the parameter domain (phase) in ``"first_order"``.
         Only ``True`` is implemented (it is always applied); ``False`` raises
@@ -462,7 +469,8 @@ class EllipticFourierAnalysis(
 
         X_transformed = np.stack(
             Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
-                delayed(self._transform_single)(X_[i], t_[i]) for i in range(len(X_))
+                delayed(call_for_sample)(i, self._transform_single, X_[i], t_[i])
+                for i in range(len(X_))
             )
         )
 
@@ -715,6 +723,11 @@ class EllipticFourierAnalysis(
         a_s = a1 * cos_th + b1 * sin_th
         c_s = c1 * cos_th + d1 * sin_th
         semi_major = np.sqrt(a_s**2 + c_s**2)
+        if semi_major <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:]]):
+            raise ValueError(
+                "Degenerate first harmonic (negligible against the higher "
+                "harmonics); cannot register. Use registration='moment' or None."
+            )
 
         norm_method = scale_method if scale_method is not None else self.norm_method
         if norm_method is None:
@@ -726,6 +739,8 @@ class EllipticFourierAnalysis(
             b_s = -a1 * sin_th + b1 * cos_th
             d_s = -c1 * sin_th + d1 * cos_th
             semi_minor = np.sqrt(b_s**2 + d_s**2)
+            if _is_segment(semi_major, semi_minor):
+                raise ValueError(_zero_area_message(semi_minor / semi_major))
             scale = np.sqrt(np.pi * semi_major * semi_minor)
 
         psi = np.arctan2(c_s, a_s)
@@ -862,10 +877,10 @@ class EllipticFourierAnalysis(
         alpha1, beta1, gamma1 = _ellipse_euler_zxz(frame1)
 
         # Handle degenerate 1st harmonic
-        if a1 < _DEGENERACY_TOL:
+        if a1 <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:], en[1:], fn[1:]]):
             raise ValueError(
-                "Degenerate 1st harmonic: the ellipse has near-zero semi-axes. "
-                "Cannot normalize 3D EFA coefficients."
+                "Degenerate first harmonic (negligible against the higher "
+                "harmonics); cannot register. Use registration='moment' or None."
             )
 
         # 1. Rescaling
@@ -877,6 +892,8 @@ class EllipticFourierAnalysis(
             scale = a1
         else:
             # Area-based (Godefroy et al. 2012)
+            if _is_segment(a1, b1):
+                raise ValueError(_zero_area_message(b1 / a1))
             area1 = np.pi * a1 * b1
             scale = np.sqrt(area1)
 
@@ -1176,6 +1193,15 @@ def _compute_ellipse_geometry_3d(
         return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     alpha, beta, gamma = _ellipse_euler_zxz(frame)
     return phi, a, b, alpha, beta, gamma
+
+
+def _zero_area_message(ratio):
+    return (
+        f"Degenerate first-order ellipse (semi-axis ratio {ratio:.2e} <= "
+        f"{_DEGREE1_RATIO_TOL:.0e}): its area is zero, so "
+        "scale_method='ellipse_area' cannot scale it. Use "
+        "scale_method='semi_major_axis'."
+    )
 
 
 def _is_segment(a, b):

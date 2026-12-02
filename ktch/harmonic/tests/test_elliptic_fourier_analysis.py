@@ -2444,6 +2444,31 @@ class TestCoplanar3dNormalization:
             )
             np.testing.assert_allclose(out[:, 1, 1], 0.0, atol=1e-12)
 
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_a_segment_cannot_be_scaled_by_its_area(self, n_dim):
+        """Scaling by the first-order area raises when that area is zero.
+
+        It divided by the area: in 2D by its rounding (the output grew by
+        about 1e9), in 3D by 0 (the output was nan).
+        """
+        s = np.linspace(0, 1, 60)
+        P = np.random.default_rng(2).normal(size=(3, n_dim))
+        curve = (
+            np.outer(s, P[0])
+            + 0.3 * np.outer(s**2, P[1])
+            + 0.1 * np.outer(np.sin(3 * s), P[2])
+        )
+        X = np.vstack([curve, curve[-2:0:-1]])
+        efa = EllipticFourierAnalysis(
+            n_dim=n_dim, n_harmonics=4, scale_method="ellipse_area"
+        )
+        with pytest.raises(ValueError, match="its area is zero"):
+            efa.fit_transform([X])
+        ok = EllipticFourierAnalysis(
+            n_dim=n_dim, n_harmonics=4, scale_method="semi_major_axis"
+        )
+        assert np.all(np.isfinite(ok.fit_transform([X])))
+
 
 class TestNyquistLimit:
     """Tests for n_harmonics near n_points // 2.
@@ -3148,3 +3173,42 @@ class TestEllipticFourierRegistration:
         )
         out = efa.fit_transform([_make_ellipse(t_num=80)])
         assert out.shape[1] == 4 * (4 + 1)
+
+
+class TestNegligibleFirstHarmonic:
+    """A first harmonic is read as zero relative to the whole shape."""
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_a_curve_traced_twice_raises(self, n_dim):
+        # The first harmonic of a curve traced twice is rounding (about 3e-15
+        # against coefficients of size 1); normalizing by it gave outputs of
+        # size about 1e14 without a warning.
+        t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
+        X = np.c_[np.cos(2 * t), np.sin(2 * t) + 0.1 * np.sin(4 * t)]
+        if n_dim == 3:
+            X = np.c_[X, 0.2 * np.cos(4 * t)]
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim)
+        with pytest.raises(ValueError, match="negligible"):
+            efa.fit_transform([X])
+
+    @pytest.mark.parametrize("n_jobs", [1, 2])
+    def test_the_error_names_the_sample(self, n_jobs):
+        t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
+        ellipse = np.c_[3 * np.cos(t), np.sin(t)]
+        traced_twice = np.c_[np.cos(2 * t), np.sin(2 * t) + 0.1 * np.sin(4 * t)]
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_jobs=n_jobs)
+        with pytest.raises(ValueError, match=r"^Sample 1: Degenerate first harmonic"):
+            efa.fit_transform([ellipse, traced_twice, ellipse])
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_the_reading_does_not_depend_on_the_units(self, n_dim):
+        t = np.linspace(0, 2 * np.pi, 200, endpoint=False)
+        X = np.c_[3 * np.cos(t) + 0.3 * np.cos(2 * t), np.sin(t) + 0.2 * np.sin(3 * t)]
+        if n_dim == 3:
+            X = np.c_[X, 0.3 * np.sin(2 * t)]
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim)
+        ref = efa.fit_transform([X])
+        harmonics = np.arange(ref.shape[1]) % 7 != 0  # the offsets keep the units
+        for factor in (1e-8, 1e8):
+            out = efa.fit_transform([X * factor])
+            assert_array_almost_equal(out[:, harmonics], ref[:, harmonics], decimal=12)
