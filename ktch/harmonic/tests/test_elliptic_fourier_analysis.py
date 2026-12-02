@@ -1,5 +1,6 @@
 """Tests for Elliptic Fourier Analysis."""
 
+import warnings
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -2662,7 +2663,8 @@ def test_efa_fit_then_transform_2d():
 def test_efa_fit_then_transform_2d_with_t():
     """fit + transform(t=...) produces same result as fit_transform(t=...) for 2D."""
     X = _load_wings_as_list(n_specimens=5)
-    t = [np.linspace(0, 2 * np.pi, len(x), endpoint=False) for x in X]
+    # (0, T]: t = 0 falls on the last point of an outline that is not closed.
+    t = [np.linspace(0, 2 * np.pi, len(x) + 1)[1:] for x in X]
 
     efa1 = EllipticFourierAnalysis(n_harmonics=6, norm=True)
     X_ft = efa1.fit_transform(X, t=t)
@@ -2671,6 +2673,86 @@ def test_efa_fit_then_transform_2d_with_t():
     X_t = efa2.fit(X).transform(X, t=t)
 
     assert_array_almost_equal(X_ft, X_t)
+
+
+class TestParameterT:
+    """t[k] is the position of X[k] and t[-1] the period."""
+
+    @staticmethod
+    def _outline(n=60):
+        s = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        return np.stack([2 * np.cos(s), np.sin(s)], axis=1)
+
+    def test_non_monotone_t_raises(self):
+        X = self._outline()
+        t = np.linspace(0, 2 * np.pi, len(X) + 1)[1:]
+        t[10], t[11] = t[11], t[10]
+        with pytest.raises(ValueError, match="non-decreasing"):
+            EllipticFourierAnalysis(n_harmonics=4).fit_transform([X], t=[t])
+
+    def test_t_from_zero_on_an_open_outline_warns_once(self):
+        X = [self._outline(), self._outline(80)]
+        t = [np.linspace(0, 2 * np.pi, len(x), endpoint=False) for x in X]
+        efa = EllipticFourierAnalysis(n_harmonics=4)
+        with pytest.warns(
+            UserWarning, match=r"does not start .* in 2 sample"
+        ) as record:
+            efa.transform(X, t=t)
+        assert len(record) == 1
+
+    def test_the_warning_points_at_the_caller(self):
+        import sklearn
+        from sklearn.decomposition import PCA
+        from sklearn.pipeline import Pipeline
+
+        X = [self._outline()]
+        t = [np.linspace(0, 2 * np.pi, len(X[0]), endpoint=False)]
+        efa = EllipticFourierAnalysis(n_harmonics=4)
+        calls = {
+            "transform": lambda: efa.transform(X, t=t),
+            "fit_transform": lambda: efa.fit_transform(X, t=t),
+        }
+        for name, call in calls.items():
+            with pytest.warns(UserWarning, match="does not start") as record:
+                call()
+            assert record[0].filename == __file__, name
+        with sklearn.config_context(enable_metadata_routing=True):
+            routed = EllipticFourierAnalysis(n_harmonics=4).set_transform_request(
+                t=True
+            )
+            pipeline = Pipeline([("efa", routed), ("pca", PCA(n_components=1))])
+            with pytest.warns(UserWarning, match="does not start") as record:
+                pipeline.fit_transform(X * 3, t=t * 3)
+        assert record[0].filename == __file__
+
+    def test_t_from_zero_after_the_period_on_a_closed_outline_warns(self):
+        X = self._outline()
+        X = np.vstack([X, X[:1]])
+        t = np.linspace(0, 2 * np.pi, len(X) + 1)[1:]
+        with pytest.warns(UserWarning, match="does not start"):
+            EllipticFourierAnalysis(n_harmonics=4).fit_transform([X], t=[t])
+
+    def test_non_finite_t_raises(self):
+        X = self._outline()
+        t = np.linspace(0, 2 * np.pi, len(X) + 1)[1:]
+        t[5] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            EllipticFourierAnalysis(n_harmonics=4).fit_transform([X], t=[t])
+
+    def test_t_from_zero_on_a_closed_outline_does_not_warn(self):
+        X = self._outline()
+        X = np.vstack([X, X[:1]])
+        t = np.linspace(0, 2 * np.pi, len(X))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            EllipticFourierAnalysis(n_harmonics=4).fit_transform([X], t=[t])
+
+    def test_t_in_half_open_period_does_not_warn(self):
+        X = self._outline()
+        t = np.linspace(0, 2 * np.pi, len(X) + 1)[1:]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            EllipticFourierAnalysis(n_harmonics=4).fit_transform([X], t=[t])
 
 
 def test_efa_clone():
@@ -2871,7 +2953,8 @@ def test_efa_pipeline_metadata_routing_t():
     from sklearn.pipeline import Pipeline
 
     X = _load_wings_as_list(n_specimens=5)
-    t = [np.linspace(0, 2 * np.pi, len(x), endpoint=False) for x in X]
+    # (0, T]: t = 0 falls on the last point of an outline that is not closed.
+    t = [np.linspace(0, 2 * np.pi, len(x) + 1)[1:] for x in X]
 
     with sklearn.config_context(enable_metadata_routing=True):
         efa = EllipticFourierAnalysis(n_harmonics=6, norm=True)

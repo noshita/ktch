@@ -147,9 +147,11 @@ print("scale: ", s[idx])
 ```
 
 ## Changing the starting point
-The starting point (arclength parameter $t = 0$ ) is often adjusted for aligning the outlines.
+The starting point is often adjusted for aligning the outlines.
 
-You can use the `numpy.roll` function for the purpose.
+You can use the `numpy.roll` function for the purpose. `np.roll(coords, -k, axis=0)` makes `coords[k]` the first point, which aligns homologous points by their index.
+
+The first point is not where the arclength parameter $t = 0$ falls. EFA treats an outline as closed, and when the last point does not repeat the first, $t = 0$ falls on the last point, one segment before the first (see the `X` parameter of `EllipticFourierAnalysis.transform`). To put `coords[k]` at $t = 0$ instead, roll by `-(k + 1)`, or close the outline by appending its first point.
 
 ```{code-cell} ipython3
 new_staring_points = np.array([rng.integers(0,len(coord)) for coord in coords], dtype=int)

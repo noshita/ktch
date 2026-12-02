@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -26,6 +28,7 @@ from sklearn.base import (
 )
 from sklearn.utils.parallel import Parallel, delayed
 
+from .._warnings import user_stacklevel
 from ._registration import (
     _DEGREE1_RATIO_TOL,
     call_for_sample,
@@ -413,11 +416,23 @@ class EllipticFourierAnalysis(
             The i-th array-like of shape (n_coords_i, n_dim) represents
             coordinate values of the i-th sample.
 
+            Each outline is treated as closed. When the last point does not
+            repeat the first, the closing segment from ``X[-1]`` to ``X[0]``
+            is added and ``t = 0`` falls on ``X[-1]`` (as in Momocs'
+            ``efourier``); ``X[0]`` is then one segment after the start. When
+            ``X[-1]`` repeats ``X[0]``, ``t = 0`` falls on ``X[0]``.
+            :meth:`inverse_transform` numbers its points the same way.
+
         t : list of array-like of shape (n_coords_i,), optional
             Parameters indicating the position on the outline of n_samples.
             The i-th element corresponds to each coordinate value in the
-            i-th element of X. If ``None``, arc-length parameterization
-            is computed automatically.
+            i-th element of X: ``t[k]`` is the position of ``X[k]``, and
+            ``t[-1]`` is the period. Pass values in ``(0, T]`` for an outline
+            whose last point does not repeat the first, and in ``[0, T]``
+            for one that does. A decreasing ``t`` raises ``ValueError``;
+            ``t[0] <= 0`` on an outline that is not closed warns, once per
+            call. If ``None``, arc-length parameterization is computed
+            automatically.
 
         Returns
         -------
@@ -466,6 +481,8 @@ class EllipticFourierAnalysis(
             ]
         else:
             X_ = X
+
+        _check_t(X_, t_)
 
         X_transformed = np.stack(
             Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
@@ -1045,6 +1062,47 @@ def _coord_names(n_dim: int) -> list[str]:
     if n_dim <= len(base):
         return base[:n_dim]
     return [f"x{d}" for d in range(n_dim)]
+
+
+def _check_t(X_list, t_list):
+    """Validate per-sample ``t`` before the samples are dispatched.
+
+    ``t[k]`` is the position of ``X[k]`` and ``t[-1]`` the period, so ``t``
+    must be finite and non-decreasing. On an outline whose last point does not
+    repeat the first, ``t = 0`` falls on the last point and ``t`` takes values
+    in ``(0, T]``; on one whose last point repeats the first, ``t = 0`` falls
+    on the first point and ``t`` takes values in ``[0, T]``. A ``t`` that does
+    not start accordingly (``t[0] <= 0`` in the first case, ``t[0] != 0`` in
+    the second) is off by one segment; such samples are counted in one
+    warning.
+    """
+    suspect = []
+    for i, (X, t) in enumerate(zip(X_list, t_list)):
+        if t is None:
+            continue
+        t_arr = np.asarray(t, dtype=float)
+        if not np.all(np.isfinite(t_arr)):
+            raise ValueError(f"Sample {i}: t must be finite.")
+        if t_arr.size and np.any(np.diff(t_arr) < 0):
+            raise ValueError(
+                f"Sample {i}: t must be non-decreasing along the outline. "
+                "t[k] is the position of X[k], and t[-1] is the period."
+            )
+        X_arr = np.asarray(X)
+        closed = np.array_equal(X_arr[0], X_arr[-1])
+        if t_arr.size and (t_arr[0] != 0 if closed else t_arr[0] <= 0):
+            suspect.append(i)
+    if suspect:
+        warnings.warn(
+            f"t does not start where EFA puts t = 0 in {len(suspect)} "
+            f"sample(s) (first: sample {suspect[0]}): their "
+            "parameterization is off by one segment. Pass t in (0, T] for an "
+            "outline whose last point does not repeat the first (t = 0 falls "
+            "on that last point), and in [0, T] for one whose last point "
+            "repeats the first.",
+            UserWarning,
+            stacklevel=user_stacklevel(),
+        )
 
 
 def _preprocess_outline(X, t, duplicated_points="infinitesimal"):
