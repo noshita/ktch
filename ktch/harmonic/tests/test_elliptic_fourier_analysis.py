@@ -22,6 +22,7 @@ from ktch.harmonic._elliptic_fourier_analysis import (
     _ellipse_frame_3d,
     rotation_matrix_3d_euler_zxz,
 )
+from ktch.harmonic._registration import SignChoice
 
 EXPORT_DIR_FIGS = Path(".pytest_artifacts/figures/")
 EXPORT_DIR_FIGS.mkdir(exist_ok=True, parents=True)
@@ -732,7 +733,7 @@ class TestNormalize3d:
     """Tests for EllipticFourierAnalysis._normalize_3d method."""
 
     def test_returns_correct_structure(self):
-        """_normalize_3d returns 11 values: 6 arrays + 5 floats."""
+        """_normalize_3d returns 12 values: 6 arrays, 5 floats, the sign choice."""
         n_harmonics = 6
         X_coords, _ = _make_3d_outline(
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
@@ -744,7 +745,7 @@ class TestNormalize3d:
         an, bn, cn, dn, en, fn = arrays
 
         result = efa._normalize_3d(an, bn, cn, dn, en, fn)
-        assert len(result) == 11
+        assert len(result) == 12
         # First 6 are arrays of shape (n_harmonics+1,)
         for i in range(6):
             assert isinstance(result[i], np.ndarray)
@@ -752,6 +753,7 @@ class TestNormalize3d:
         # Last 5 are floats (alpha, beta, gamma, phi, scale)
         for i in range(6, 11):
             assert isinstance(result[i], (float, np.floating))
+        assert isinstance(result[11], SignChoice)
 
     def test_reversed_direction_is_kept(self):
         """t -> -t gives the output turned by h_rev, not the same output.
@@ -946,7 +948,7 @@ class TestNormMethodParameter:
         )
         expected_scale = np.sqrt(np.pi * a1 * b1)
 
-        _, _, _, _, _, _, alpha, beta, gamma, phi, scale = efa._normalize_3d(
+        _, _, _, _, _, _, alpha, beta, gamma, phi, scale, _ = efa._normalize_3d(
             an, bn, cn, dn, en, fn
         )
 
@@ -1018,7 +1020,7 @@ class TestNormMethodParameter:
         fn = np.array([0.0, zs1, 0, 0, 0, 0, 0])
 
         efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics)
-        An, Bn, Cn, Dn, En, Fn, alpha, beta, gamma, phi, scale = efa._normalize_3d(
+        An, Bn, Cn, Dn, En, Fn, alpha, beta, gamma, phi, scale, _ = efa._normalize_3d(
             an, bn, cn, dn, en, fn
         )
 
@@ -1082,7 +1084,7 @@ class TestTransform3dNormIntegration:
         an, bn, cn, dn, en, fn = arrays
 
         # Get expected orientation/scale from _normalize_3d
-        _, _, _, _, _, _, alpha_exp, beta_exp, gamma_exp, phi_exp, scale_exp = (
+        _, _, _, _, _, _, alpha_exp, beta_exp, gamma_exp, phi_exp, scale_exp, _ = (
             efa._normalize_3d(an, bn, cn, dn, en, fn)
         )
 
@@ -1440,7 +1442,7 @@ class TestSemiMajorAxisNormalization:
             an[1], bn[1], cn[1], dn[1], en[1], fn[1]
         )
 
-        *_, scale = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        *_, scale, _ = efa._normalize_3d(an, bn, cn, dn, en, fn)
         assert scale == pytest.approx(a1, rel=1e-10)
 
     def test_scale_differs_from_area_method(self):
@@ -1462,8 +1464,8 @@ class TestSemiMajorAxisNormalization:
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        *_, scale_area = efa_area._normalize_3d(an, bn, cn, dn, en, fn)
-        *_, scale_semi = efa_semi._normalize_3d(an, bn, cn, dn, en, fn)
+        *_, scale_area, _ = efa_area._normalize_3d(an, bn, cn, dn, en, fn)
+        *_, scale_semi, _ = efa_semi._normalize_3d(an, bn, cn, dn, en, fn)
 
         assert scale_area != pytest.approx(scale_semi, rel=1e-3)
 
@@ -1512,10 +1514,10 @@ class TestSemiMajorAxisNormalization:
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        _, _, _, _, _, _, a_a, b_a, g_a, phi_a, _ = efa_area._normalize_3d(
+        _, _, _, _, _, _, a_a, b_a, g_a, phi_a, _, _ = efa_area._normalize_3d(
             an, bn, cn, dn, en, fn
         )
-        _, _, _, _, _, _, a_s, b_s, g_s, phi_s, _ = efa_semi._normalize_3d(
+        _, _, _, _, _, _, a_s, b_s, g_s, phi_s, _, _ = efa_semi._normalize_3d(
             an, bn, cn, dn, en, fn
         )
 

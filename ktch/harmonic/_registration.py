@@ -48,11 +48,38 @@ _DEGREE1_RATIO_TOL = 1e-12
 
 # Rules that choose an element of the residual group after degree 1
 # (sign_method).
-_SIGN_METHODS = ("auto", "parameter", "codomain")
+_SIGN_METHODS = ("auto", "parameter", "codomain", "shape")
 
 # Score difference within which two candidates of the residual group tie
 # under a rule; the next anchor of the route then decides between them.
 _TIE_TOL = 1e-10
+
+# Default sign_tol: the size at or below which sign_method="shape" reads a
+# skewness, or a moment of the hierarchy, as zero. It absorbs the rounding of
+# an exactly symmetric axis (about 1e-11 on smooth shapes), not the noise of
+# the data.
+_SIGN_TOL = 1e-9
+
+# Highest order of the moment hierarchy of sign_method="shape". A centrally
+# symmetric shape has every odd moment zero. After order 2, the next
+# statistic that can tell its candidates apart is therefore of order 4.
+_SHAPE_MAX_ORDER = 4
+
+# Multiple of the smallest node counts (those that integrate the cube of a
+# band-limited shape exactly) of the grids of sign_method="shape", which
+# decides on the grid of 2 * _SHAPE_REFINE times them. The density of the
+# shape's own measure is not band-limited, and its integrals converge with
+# the node count rather than being exact.
+_SHAPE_REFINE = 8
+
+# Largest number of quadrature nodes evaluated at once, which bounds the
+# memory of sign_method="shape" whatever the degree.
+_SHAPE_CHUNK_NODES = 2**15
+
+# Fraction of the largest variance below which an axis has no extent: its
+# skewness and its moments are read as zero (an EFA-3D ellipse has no extent
+# along its normal).
+_NO_EXTENT = 1e-20
 
 # SPHARM-PDM's flip indices as signs on the axes (x, y, z), x the longest
 # (doc/explanation/harmonic.md). The odd patterns 4-7 reverse the parameter
@@ -163,9 +190,11 @@ def validate_registration(
     allow_first_order,
     reflect=False,
     sign_method="auto",
+    sign_axes=None,
     align_parameter=True,
     flip=None,
     allow_flip_index=False,
+    normal_axis_kept=False,
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
 
@@ -193,12 +222,18 @@ def validate_registration(
     sign_method : str, default="auto"
         Rule choosing the element of the residual group; see
         :func:`validate_sign_method`.
+    sign_axes : sequence of int or None, default=None
+        Axes ``sign_method="shape"`` decides, in order; see
+        :func:`validate_sign_axes`.
     align_parameter : bool, default=True
         Whether ``first_order`` aligns the parameter domain.
     flip : None, sequence of int or int, default=None
         Explicit element of the residual group; see :func:`validate_flip`.
     allow_flip_index : bool, default=False
         Whether ``flip`` may be a SPHARM-PDM flip index.
+    normal_axis_kept : bool, default=False
+        Whether the ``first_order`` candidates keep the sign of axis 2, the
+        normal of a planar first-order ellipse (EFA and DHA in 3D).
 
     Raises
     ------
@@ -222,6 +257,7 @@ def validate_registration(
     # shows before registration is switched on.
     validate_values(
         sign_method=sign_method,
+        sign_axes=sign_axes,
         flip=flip,
         n_dim=n_dim,
         allow_flip_index=allow_flip_index,
@@ -251,6 +287,9 @@ def validate_registration(
             f"n_dim={n_dim}. Use registration=None for non-shape data "
             "(normalization of n-D fields belongs to a separate interface)."
         )
+    validate_sign_axes(
+        sign_axes, method, n_dim=n_dim, normal_axis_kept=normal_axis_kept
+    )
     allowed = scale_methods_by_registration[method]
     if scale_method not in allowed:
         raise ValueError(
@@ -284,7 +323,14 @@ def validate_sign_method(sign_method, method, *, align_parameter=True):
         )
 
 
-def validate_values(*, sign_method, flip=None, n_dim=None, allow_flip_index=False):
+def validate_values(
+    *,
+    sign_method,
+    sign_axes=None,
+    flip=None,
+    n_dim=None,
+    allow_flip_index=False,
+):
     """Check each registration argument's own values, whatever the method.
 
     The checks that depend on the method or on other arguments stay in
@@ -296,6 +342,13 @@ def validate_values(*, sign_method, flip=None, n_dim=None, allow_flip_index=Fals
         raise ValueError(
             f"sign_method must be one of {_SIGN_METHODS}, got {sign_method!r}"
         )
+    if sign_axes is not None:
+        # An order is the meaning of the argument: a set has none.
+        if isinstance(sign_axes, (set, frozenset)) or np.ndim(sign_axes) != 1:
+            raise ValueError(
+                f"sign_axes must be a sequence of axis indices, got {sign_axes!r}"
+            )
+        validate_sign_axes(sign_axes, None, n_dim=n_dim)
     if flip is not None:
         if isinstance(flip, (int, np.integer)) and not isinstance(flip, bool):
             if not allow_flip_index:
@@ -321,6 +374,67 @@ def validate_values(*, sign_method, flip=None, n_dim=None, allow_flip_index=Fals
                     f"flip must be {n_dim} signs (-1 or 1) on the codomain axes, "
                     f"got {flip!r}"
                 )
+
+
+def validate_sign_axes(sign_axes, method, *, n_dim, normal_axis_kept=False):
+    """Validate ``sign_axes`` and return it as a tuple of axis indices.
+
+    ``sign_axes`` names the axes whose skewness ``sign_method="shape"`` makes
+    positive, in the order it tries them, in place of the order of
+    descending ``|gamma|``.
+
+    Parameters
+    ----------
+    sign_axes : sequence of int or None
+        Distinct indices of codomain axes, or ``None``.
+    method : str or None
+        The resolved registration method.
+    n_dim : int
+        Codomain dimension.
+    normal_axis_kept : bool, default=False
+        Whether the ``first_order`` candidates keep the sign of axis 2, the
+        normal of a planar first-order ellipse (EFA and DHA in 3D): the side
+        of the curve or surface that faces +z follows the running direction
+        or the disk's orientation, and no rule chooses it.
+
+    Returns
+    -------
+    tuple of int or None
+
+    Raises
+    ------
+    ValueError
+        For a value that is not a non-empty sequence of distinct integers in
+        ``range(n_dim)``, and for axis 2 when ``normal_axis_kept`` and
+        ``method`` is ``"first_order"``.
+    """
+    if sign_axes is None:
+        return None
+    if isinstance(sign_axes, (str, bytes)) or not hasattr(sign_axes, "__iter__"):
+        raise ValueError(
+            f"sign_axes must be a sequence of axis indices, got {sign_axes!r}"
+        )
+    axes = tuple(sign_axes)
+    if (
+        not axes
+        or any(
+            isinstance(a, bool) or not isinstance(a, (int, np.integer)) for a in axes
+        )
+        or len(set(axes)) != len(axes)
+        or any(not 0 <= a < n_dim for a in axes)
+    ):
+        raise ValueError(
+            f"sign_axes must be distinct axis indices in 0-{n_dim - 1}, "
+            f"got {sign_axes!r}"
+        )
+    if normal_axis_kept and method == "first_order" and 2 in axes:
+        raise ValueError(
+            "sign_axes names axis 2, the normal of the first-order plane: the "
+            "candidates keep the side that faces +z, which follows the running "
+            "direction (or the disk's orientation). Its sign is not chosen. "
+            "Name x (0) or y (1)."
+        )
+    return tuple(int(a) for a in axes)
 
 
 def validate_flip(flip, method, *, n_dim, allow_index=False, align_parameter=True):
@@ -408,11 +522,12 @@ def flip_parts(signs):
 def sign_route(sign_method):
     """The anchors that ``sign_method`` tries, in order.
 
-    ``"parameter"`` falls back to ``"codomain"``; what neither decides goes to
-    stage 3, the first remaining candidate (see :func:`choose_candidate`).
+    ``"parameter"`` and ``"shape"`` fall back to ``"codomain"``; what no
+    anchor decides goes to stage 3, the first remaining candidate (see
+    :func:`choose_candidate`).
     """
-    if sign_method == "parameter":
-        return ("parameter", "codomain")
+    if sign_method in ("parameter", "shape"):
+        return (sign_method, "codomain")
     return ("codomain",)
 
 
@@ -426,12 +541,17 @@ class SignChoice:
         Position of the chosen candidate.
     stage : str
         What left one candidate: ``"parameter"`` or ``"codomain"`` (the
-        anchor of that name), or ``"tie"`` (stage 3: the candidates still
-        tied after the route, of which the first is kept).
+        anchor of that name), ``"skewness"`` or ``"hierarchy"`` (the
+        statistics of ``sign_method="shape"``), or ``"tie"`` (stage 3: the
+        candidates still tied after the route, of which the first is kept).
+    order : int
+        Order of the last moment of the hierarchy that decided (``0``
+        otherwise).
     """
 
     index: int
     stage: str
+    order: int = 0
 
 
 def choose_candidate(scores, route):
@@ -445,8 +565,9 @@ def choose_candidate(scores, route):
 
     Parameters
     ----------
-    scores : dict of str to array-like of shape (n_candidates,)
-        For each anchor, a score per candidate (higher is better).
+    scores : dict of str to array-like of shape (n_candidates,) or ShapeChoice
+        For each anchor, a score per candidate (higher is better), or for
+        ``"shape"`` the :class:`ShapeChoice` that holds them.
     route : sequence of str
         Anchors in order (:func:`sign_route`).
 
@@ -454,14 +575,23 @@ def choose_candidate(scores, route):
     -------
     SignChoice
     """
-    remaining = np.arange(len(scores[route[0]]))
+    remaining = np.arange(len(_score_values(scores[route[0]])))
     for anchor in route:
-        values = np.asarray(scores[anchor], dtype=float)[remaining]
+        entry = scores[anchor]
+        values = _score_values(entry)[remaining]
         kept = values >= values.max() - _TIE_TOL
         if kept.sum() == 1:
+            if isinstance(entry, ShapeChoice):
+                return SignChoice(int(remaining[kept][0]), entry.stage, entry.order)
             return SignChoice(int(remaining[kept][0]), anchor)
         remaining = remaining[kept]
     return SignChoice(int(remaining[0]), "tie")
+
+
+def _score_values(entry):
+    if isinstance(entry, ShapeChoice):
+        return entry.scores
+    return np.asarray(entry, dtype=float)
 
 
 def dominant_signs(axes):
@@ -507,6 +637,228 @@ def proper_sign_patterns(n_dim):
     ]
 
 
+@dataclass(frozen=True, eq=False)
+class ShapeChoice:
+    """What ``sign_method="shape"`` read from a shape (:func:`shape_choice`).
+
+    Attributes
+    ----------
+    scores : ndarray of shape (n_candidates,)
+        ``1.0`` for the candidates the rule keeps, ``0.0`` for the others.
+        Several are kept when the shape does not tell them apart.
+    stage : str
+        ``"skewness"`` or ``"hierarchy"``, whichever narrowed the candidates
+        last; ``""`` when neither did.
+    order : int
+        Order of the last moment of the hierarchy that narrowed them (``0``
+        otherwise).
+    """
+
+    scores: np.ndarray
+    stage: str
+    order: int
+
+
+def shape_choice(sample, signs, *, tol, axes=None, max_order=_SHAPE_MAX_ORDER):
+    """Choose among residual-group candidates by the shape.
+
+    The statistics are moments of the registered shape over its own measure
+    (arc length or surface area). They depend on neither the
+    parameterization nor the pose. A candidate with codomain signs ``s``
+    relative to the first one changes the skewness ``gamma_i = m3_i /
+    m2_i**1.5`` of axis ``i`` to ``s_i gamma_i``, and a normalized central
+    moment ``mu_alpha = E[prod u_i**alpha_i]`` (``u_i`` the axis coordinate
+    divided by its standard deviation) to ``prod s_i**alpha_i mu_alpha``.
+
+    1. Skewness: the axes are taken in descending ``|gamma|``, or in the order
+       of ``axes``; each axis whose sign still differs among the kept
+       candidates keeps those that make its ``gamma`` positive. An axis with
+       ``|gamma| <= tol`` decides nothing.
+    2. Moment hierarchy, for the candidates still kept: for each order
+       ``k = 2..max_order``, the moments of order ``k`` in descending ``|mu|``
+       whose sign differs among the kept candidates keep those that make them
+       positive, while ``|mu|`` exceeds ``tol``. A centrally symmetric shape
+       has every odd moment zero, and its candidates are told apart by cross
+       moments of even order. The moments of order 3 include the skewness of
+       the axes that ``axes`` leaves out.
+
+    The rule decides on the grid of ``2 * _SHAPE_REFINE`` times the smallest
+    node counts.
+
+    Parameters
+    ----------
+    sample : callable
+        ``sample(refine)`` returns an iterable of ``(points, weights)``
+        chunks: the registered shape of the first candidate at the nodes of
+        the grid of ``refine`` times the smallest node counts, and the
+        quadrature weights times the density of the shape's own measure. It
+        is called once per pass over a grid.
+    signs : array-like of shape (n_candidates, n_dim)
+        Codomain signs of each candidate relative to the first.
+    tol : float
+        Size at or below which a skewness or a moment counts as zero.
+    axes : sequence of int, optional
+        The axes the skewness decides, in order. ``None`` takes every axis in
+        descending ``|gamma|``.
+    max_order : int, default=4
+        Highest order of the hierarchy.
+
+    Returns
+    -------
+    ShapeChoice
+    """
+    signs = np.asarray(signs, dtype=float)
+    return _shape_rule(
+        _ShapeGrid(lambda: sample(2 * _SHAPE_REFINE)),
+        signs,
+        tol=tol,
+        axes=axes,
+        max_order=max_order,
+    )
+
+
+class _ShapeGrid:
+    """Moments of a shape over its own measure on one quadrature grid.
+
+    ``chunks()`` returns an iterable of ``(points, weights)`` over the nodes
+    of the grid; each pass over the nodes calls it again, and the nodes are
+    never held at once. The skewness takes one pass, of raw sums moved to the
+    mean (exact up to rounding while the mean is within a few standard
+    deviations of the origin, as it is once the constant mode is dropped).
+    The moments of the hierarchy take one more pass per order, made only when
+    the rule reaches that order.
+    """
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+        total, s1, s2, s3 = 0.0, 0.0, 0.0, 0.0
+        for points, weights in chunks():
+            total = total + weights.sum()
+            s1 = s1 + weights @ points
+            power = points * points
+            s2 = s2 + weights @ power
+            power *= points
+            s3 = s3 + weights @ power
+        if not total > 0:
+            # A shape of zero measure (or non-finite points) has no moments:
+            # every statistic reads zero, and the rule decides nothing.
+            mean = m2 = m3 = np.zeros(np.shape(s1)[-1] if np.ndim(s1) else 0)
+            total = 0.0
+        else:
+            mean = s1 / total
+            e2 = s2 / total
+            m2 = e2 - mean**2
+            m3 = s3 / total - 3.0 * mean * e2 + 2.0 * mean**3
+        self.extent = m2 > _NO_EXTENT * m2.max() if m2.size else np.zeros(0, bool)
+        self.mean = mean
+        self.sd = np.sqrt(np.where(self.extent, m2, 1.0))
+        self.gamma = np.where(self.extent, m3 / self.sd**3, 0.0)
+        self._total = total
+        self._moments = {}
+
+    def moments(self, order):
+        """Exponents and normalized central moments of the monomials of ``order``."""
+        if order not in self._moments:
+            alphas = _monomial_exponents(self.mean.shape[0], order)
+            sums = np.zeros(len(alphas))
+            for points, weights in self._chunks():
+                unit = np.where(self.extent, (points - self.mean) / self.sd, 0.0)
+                # powers[i][k] = unit[:, i] ** k, built by products
+                powers = []
+                for column in unit.T:
+                    row = [np.ones_like(column)]
+                    for _ in range(order):
+                        row.append(row[-1] * column)
+                    powers.append(row)
+                for j, alpha in enumerate(alphas):
+                    monomial = weights.copy()
+                    for i, a in enumerate(alpha):
+                        if a:
+                            monomial *= powers[i][a]
+                    sums[j] += monomial.sum()
+            self._moments[order] = (
+                alphas,
+                sums / self._total if self._total > 0 else np.zeros_like(sums),
+            )
+        return self._moments[order]
+
+    def value(self, key):
+        """The statistic ``key``.
+
+        ``(0, i)`` is the skewness of axis ``i``, ``(k, j)`` moment ``j`` of
+        order ``k``.
+        """
+        order, j = key
+        return self.gamma[j] if order == 0 else self.moments(order)[1][j]
+
+
+def _shape_rule(grid, signs, *, tol, axes, max_order):
+    """The rule of :func:`shape_choice` on ``grid``."""
+    keep = np.arange(len(signs))
+    order = axes if axes is not None else np.argsort(-np.abs(grid.gamma), kind="stable")
+    keep, decided = _ordered_pass(grid.gamma, signs, keep, tol, order)
+    stage, last = ("skewness", 0) if decided else ("", 0)
+    for k in range(2, max_order + 1):
+        if keep.size == 1:
+            break
+        alphas, mu = grid.moments(k)
+        negated = (signs < 0).astype(int) @ alphas.T
+        parity = np.where(negated % 2 == 1, -1.0, 1.0)  # (candidates, moments)
+        keep, decided = _ordered_pass(
+            mu, parity, keep, tol, np.argsort(-np.abs(mu), kind="stable")
+        )
+        if decided:
+            stage, last = "hierarchy", k
+    scores = np.zeros(len(signs))
+    scores[keep] = 1.0
+    return ShapeChoice(scores, stage, last)
+
+
+def _ordered_pass(values, parity, keep, tol, order):
+    """One pass of the sign rule over the statistics ``values`` in ``order``.
+
+    Each statistic whose ``parity`` (sign under each candidate) still differs
+    among the kept candidates keeps those under which it is positive; one
+    with ``|value| <= tol`` decides nothing.
+
+    Returns
+    -------
+    keep : ndarray
+        The kept candidates.
+    decided : bool
+        Whether a statistic narrowed them.
+    """
+    decided = False
+    for j in order:
+        j = int(j)
+        if keep.size == 1:
+            break
+        p = parity[keep, j]
+        if np.all(p == p[0]) or abs(values[j]) <= tol:
+            continue
+        keep = keep[p * values[j] > 0]
+        decided = True
+    return keep, decided
+
+
+def _monomial_exponents(n_dim, order):
+    """Exponent vectors of the monomials of degree ``order`` in ``n_dim`` variables.
+
+    Ordered lexicographically, highest power of the first axis first.
+    """
+    out = [alpha for alpha in np.ndindex(*(order + 1,) * n_dim) if sum(alpha) == order]
+    return np.array(sorted(out, reverse=True), dtype=int)
+
+
+def even_node_count(n):
+    """The smallest even integer at least ``n``.
+
+    An even number of uniform nodes on a circle is mapped onto itself by a
+    half turn and by a reversal, the parameter actions of the residual group.
+    """
+    return n + (n % 2)
+
+
 @dataclass(frozen=True)
 class SampleRecord:
     """What registration records about one sample besides its coefficients.
@@ -525,6 +877,18 @@ class SampleRecord:
     """
 
     direction: int = 0
+
+
+def node_chunks(n_rows, n_columns):
+    """Slices of rows of an ``n_rows`` by ``n_columns`` grid of nodes.
+
+    Each slice covers at most ``_SHAPE_CHUNK_NODES`` nodes (at least one row),
+    so that a sampler of ``sign_method="shape"`` evaluates the shape a block
+    of rows at a time.
+    """
+    step = max(1, _SHAPE_CHUNK_NODES // n_columns)
+    for start in range(0, n_rows, step):
+        yield slice(start, min(start + step, n_rows))
 
 
 def running_direction(m1):
@@ -672,7 +1036,10 @@ def moment_frame(
     sign_method: str = "auto",
     *,
     reference=None,
-) -> tuple[npt.NDArray[np.float64], float, npt.NDArray[np.float64]]:
+    shape=None,
+    sign_axes=None,
+    sign_tol: float = _SIGN_TOL,
+) -> tuple[npt.NDArray[np.float64], float, npt.NDArray[np.float64], SignChoice | None]:
     """Principal-axis frame from the second moment of coefficient vectors.
 
     For an orthonormal basis, ``M = sum_k a_k a_k^T`` equals the shape second
@@ -684,19 +1051,30 @@ def moment_frame(
     ----------
     vectors : ndarray of shape (n_modes, n_dim)
         Coefficient vectors of all non-constant modes (one row per mode).
-    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How the signs of the axes are chosen. ``"auto"``: the skewness of the
         mode projections (positive skew), falling back to the
         largest-magnitude component for (near-)symmetric axes.
         ``"parameter"``: the proper sign pattern whose rotation ``Q.T`` is
         nearest ``reference`` (largest trace of ``Q.T reference.T``), then
         ``"codomain"``. ``"codomain"``: the proper sign pattern whose rotation
-        ``Q.T`` is nearest the identity (largest trace). At an exact tie
+        ``Q.T`` is nearest the identity (largest trace). ``"shape"``: the
+        proper sign pattern that :func:`shape_choice` keeps for the shape seen
+        along the principal axes, then ``"codomain"``. At an exact tie
         (stage 3), each axis with its largest-magnitude component positive
         (:func:`dominant_signs`), the last giving way to a proper rotation.
     reference : ndarray of shape (n_dim, n_dim), optional
         The rotation ``sign_method="parameter"`` keeps nearest: the codomain
         rotation of ``align_parameter=False``. Required for that rule.
+    shape : callable, optional
+        ``shape(refine)`` returns the chunks of ``(points, weights)`` of the
+        input's shape in the input's codomain frame (see
+        :func:`shape_choice`). Required for ``sign_method="shape"``.
+    sign_axes : tuple of int, optional
+        The principal axes (in descending variance) ``sign_method="shape"``
+        decides, in order; ``None`` takes them in descending ``|gamma|``.
+    sign_tol : float, default=1e-9
+        Zero tolerance of ``sign_method="shape"``.
 
     Returns
     -------
@@ -708,6 +1086,8 @@ def moment_frame(
         ``sqrt(trace(M))``, the RMS (centroid) size.
     eigenvalues : ndarray of shape (n_dim,)
         Variances along the principal axes (descending).
+    choice : SignChoice or None
+        How a route chose the signs (``None`` for ``"auto"``).
     """
     vectors = np.asarray(vectors, dtype=float)
     n_dim = vectors.shape[1]
@@ -743,6 +1123,7 @@ def moment_frame(
     if n_dim > 0 and np.linalg.det(Q) < 0:
         Q[:, -1] = -Q[:, -1]
 
+    choice = None
     if sign_method != "auto" and n_dim in (2, 3):
         patterns = proper_sign_patterns(n_dim)
         diag = np.diag(Q)
@@ -751,10 +1132,19 @@ def moment_frame(
             # trace of (Q g)^T reference^T, a sign per entry of diag(reference Q)
             nearest = np.diag(reference @ Q)
             scores["parameter"] = [float(g @ nearest) for g in patterns]
-        Q = Q * patterns[choose_candidate(scores, sign_route(sign_method)).index]
+        if sign_method == "shape":
+            frame = Q.copy()
+            scores["shape"] = shape_choice(
+                lambda refine: ((pts @ frame, wts) for pts, wts in shape(refine)),
+                patterns,
+                tol=sign_tol,
+                axes=sign_axes,
+            )
+        choice = choose_candidate(scores, sign_route(sign_method))
+        Q = Q * patterns[choice.index]
 
     size = float(np.sqrt(np.sum(np.clip(w, 0.0, None))))
-    return Q, size, w
+    return Q, size, w, choice
 
 
 def moment_register(
@@ -765,12 +1155,18 @@ def moment_register(
     sign_method: str = "auto",
     first_order_block=None,
     flip=None,
+    sign_axes=None,
+    sign_tol: float = _SIGN_TOL,
+    sample_shape=None,
 ) -> tuple[npt.NDArray[np.float64], SampleRecord]:
     """Apply moment-based codomain registration to a flat coefficient vector.
 
     Removes translation (constant mode -> 0), rotates the codomain to the
     principal-axis frame, and optionally divides by the centroid size. Does
     not touch the parameter domain, which ``moment`` does not resolve.
+    ``sign_method="shape"`` reads the shape in the input's parameterization,
+    so its choice is independent of that parameterization to the accuracy of
+    the quadrature, not exactly as it is for ``first_order``.
 
     Parameters
     ----------
@@ -782,7 +1178,7 @@ def moment_register(
     scale : bool, default=True
         Divide by ``centroid_size`` (shape space) when ``True``; keep size
         (form space) when ``False``.
-    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How the signs of the principal axes are chosen. ``"parameter"`` keeps
         the registration nearest the frame of ``align_parameter=False``, the
         codomain rotation that :func:`first_order_polar_frame` takes from
@@ -793,6 +1189,16 @@ def moment_register(
     flip : ndarray of shape (n_dim,) or None, default=None
         Signs applied to the principal axes after ``sign_method``
         (validated by :func:`validate_flip`).
+    sign_axes : tuple of int, optional
+        The principal axes ``sign_method="shape"`` decides, in order; see
+        :func:`moment_frame`.
+    sign_tol : float, default=1e-9
+        Zero tolerance of ``sign_method="shape"``.
+    sample_shape : callable, optional
+        The estimator's sampler of its shape: ``sample_shape(mat, refine)``
+        maps the coefficient matrix of shape ``(n_dim, n_modes)`` to the
+        chunks of ``(points, weights)`` at the nodes of the grid of ``refine``
+        times the smallest node counts. Required for ``sign_method="shape"``.
 
     Returns
     -------
@@ -818,17 +1224,27 @@ def moment_register(
             raise ValueError(
                 "sign_method='parameter' with registration='moment' takes its "
                 "frame from the first-order block, which needs the first-order "
-                "modes (n_harmonics >= 1). Use sign_method='codomain'."
+                "modes (n_harmonics >= 1). Use sign_method='shape' or 'codomain'."
             )
         reference, _ = first_order_polar_frame(
             first_order_block,
             size_tol=_SIZE_TOL,
             user="sign_method='parameter' with registration='moment'",
-            remedy="Use sign_method='codomain'.",
+            remedy="Use sign_method='shape' or 'codomain'.",
         )
 
     vectors = mat[:, 1:].T  # exclude the constant (translation) mode
-    Q, size, _ = moment_frame(vectors, sign_method=sign_method, reference=reference)
+    shape = None
+    if sign_method == "shape":
+        shape = lambda refine: sample_shape(mat, refine)  # noqa: E731
+    Q, size, _, choice = moment_frame(
+        vectors,
+        sign_method=sign_method,
+        reference=reference,
+        shape=shape,
+        sign_axes=sign_axes,
+        sign_tol=sign_tol,
+    )
     if flip is not None:
         Q = Q * np.asarray(flip, dtype=float)
 
@@ -888,6 +1304,10 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
     sign_method : str, default="auto"
         How the element of the residual group is chosen; concrete
         registrations state the values they accept.
+    sign_axes : sequence of int or None, default=None
+        The axes whose skewness ``sign_method="shape"`` makes positive, in
+        the order it tries them; ``None`` takes them in descending
+        ``|gamma|``.
     flip : None, sequence of int or int, default=None
         An element of the residual group applied after ``sign_method``;
         concrete registrations state the values they accept.
@@ -917,6 +1337,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         verbose=0,
         *,
         sign_method="auto",
+        sign_axes=None,
         flip=None,
     ):
         self.n_dim = n_dim
@@ -925,6 +1346,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         self.scale_method = scale_method
         self.align_parameter = align_parameter
         self.sign_method = sign_method
+        self.sign_axes = sign_axes
         self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform

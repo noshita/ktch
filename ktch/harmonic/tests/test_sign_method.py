@@ -1,5 +1,6 @@
 """Tests for sign_method, the choice within the residual group of degree 1."""
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,15 +18,31 @@ from ktch.harmonic import (
     rotate_spharm_coeffs,
     rotation_matrix_2d,
 )
-from ktch.harmonic._disk_harmonic_analysis import _disk_harm_basis_matrix
+from ktch.harmonic import _registration as registration
+from ktch.harmonic._disk_harmonic_analysis import (
+    _dha_shape_chunks,
+    _dha_shape_tables,
+    _disk_harm_basis_matrix,
+)
+from ktch.harmonic._elliptic_fourier_analysis import _efa_shape_chunks
 from ktch.harmonic._registration import (
+    _SHAPE_REFINE,
     SPHARM_PDM_FLIP_SIGNS,
+    _ShapeGrid,
     choose_candidate,
     moment_frame,
     moment_register,
+    node_chunks,
     proper_sign_patterns,
+    shape_choice,
     shift_score,
     sign_route,
+)
+from ktch.harmonic._spherical_harmonic_analysis import (
+    _real_sph_harm_basis_matrix,
+    _register_spharm_coef,
+    _spharm_shape_chunks,
+    _spharm_shape_tables,
 )
 
 _COEF_PATH = (
@@ -82,6 +99,17 @@ def _roll(X, k):
     return np.vstack([X[k:-1], X[:k], X[k : k + 1]])
 
 
+def _sampled(chunks, mat, refine=2 * _SHAPE_REFINE):
+    """All the nodes of a shape sampler, on the grid that decides by default."""
+    points, weights = zip(*chunks(mat, refine))
+    return np.concatenate(points), np.concatenate(weights)
+
+
+def _shape_scores(points, weights, patterns, **kwargs):
+    """The scores of shape_choice for a point set that is the same on every grid."""
+    return shape_choice(lambda refine: [(points, weights)], patterns, **kwargs).scores
+
+
 class TestChooser:
     def test_each_anchor_decides_what_the_previous_left(self):
         scores = {"parameter": [0.0, 0.0, -1.0], "codomain": [1.0, 2.0, 3.0]}
@@ -108,7 +136,7 @@ class TestChooser:
     def test_moment_codomain_takes_the_rotation_nearest_the_identity(self, n_dim):
         vectors = np.random.default_rng(1).standard_normal((40, n_dim))
         vectors = vectors @ _random_rotation(n_dim, 2).T
-        Q, _, _ = moment_frame(vectors, sign_method="codomain")
+        Q, *_ = moment_frame(vectors, sign_method="codomain")
         assert np.linalg.det(Q) == pytest.approx(1.0)
         for g in proper_sign_patterns(n_dim):
             assert np.trace(Q) >= np.trace(Q * g) - 1e-12
@@ -258,7 +286,7 @@ class TestSphericalHarmonic:
         auto = self._reg().fit_transform(raw)
         # Each rule picks an element of the same residual group, whose action
         # on the registered coefficients is a sign per coefficient.
-        for sign_method in ("parameter", "codomain"):
+        for sign_method in ("parameter", "codomain", "shape"):
             out = self._reg(sign_method=sign_method).fit_transform(raw)
             assert_allclose(np.abs(out), np.abs(auto), atol=1e-10)
 
@@ -351,6 +379,23 @@ class TestSphericalHarmonic:
 
 
 class TestMoment:
+    @pytest.mark.parametrize("scale", [True, False])
+    def test_a_shape_without_extent(self, scale):
+        # Its moments are 0/0 and read as zero. The rule decides nothing, and
+        # registration behaves as without sign_method="shape": a clear
+        # ValueError when scaling, coefficients otherwise.
+        X = np.c_[np.ones((2, 1)), np.zeros((2, 11))]
+        reg = SphericalHarmonicRegistration(
+            method="moment", sign_method="shape", scale=scale
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            if scale:
+                with pytest.raises(ValueError, match="near-zero centroid size"):
+                    reg.fit_transform(X)
+            else:
+                assert reg.fit_transform(X).shape == X.shape
+
     def test_codomain_is_idempotent(self):
         # Coefficients already in the principal frame are not turned again.
         coeffs = EllipticFourierAnalysis(
@@ -558,7 +603,7 @@ class TestValidation:
 
         make, _ = _ESTIMATORS[name]
         parameters = inspect.signature(type(make())).parameters
-        for name in ("sign_method", "flip"):
+        for name in ("sign_method", "sign_axes", "flip"):
             assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
 
     @pytest.mark.parametrize("name", list(_ESTIMATORS))
@@ -571,8 +616,41 @@ class TestValidation:
     @pytest.mark.parametrize("name", list(_ESTIMATORS))
     def test_moment_accepts_every_sign_method(self, name):
         make, key = _ESTIMATORS[name]
-        for sign_method in ("auto", "parameter", "codomain"):
+        for sign_method in ("auto", "parameter", "codomain", "shape"):
             _run(make(sign_method=sign_method, **{key: "moment"}))
+
+    @pytest.mark.parametrize("name", list(_ESTIMATORS))
+    @pytest.mark.parametrize("sign_axes", [{0}, np.array(0), (5,), (0, 0), "0"])
+    def test_sign_axes_values_are_checked_without_registration(self, name, sign_axes):
+        make, key = _ESTIMATORS[name]
+        with pytest.raises(ValueError, match="sign_axes"):
+            _run(make(sign_axes=sign_axes, **{key: None}))
+
+    @pytest.mark.parametrize("name", list(_ESTIMATORS))
+    @pytest.mark.parametrize("sign_axes", [(0, 0), (5,), (True,), "0", (), (0.5,), 1])
+    def test_sign_axes_are_distinct_axis_indices(self, name, sign_axes):
+        make, _ = _ESTIMATORS[name]
+        with pytest.raises(ValueError, match="sign_axes must be"):
+            _run(make(sign_method="shape", sign_axes=sign_axes))
+
+    @pytest.mark.parametrize("name", ["efa3d", "dha"])
+    def test_sign_axes_cannot_name_the_normal_of_a_planar_frame(self, name):
+        # The candidates keep the running direction (the disk's orientation),
+        # so the side that faces +z is not chosen.
+        make = {
+            "efa3d": lambda **k: EllipticFourierAnalysis(n_harmonics=4, n_dim=3, **k),
+            "dha": _ESTIMATORS["dha"][0],
+        }[name]
+        key = "registration"
+
+        def run(est):
+            if name == "efa3d":
+                return est.fit_transform(_curves_3d(1, n_harmonics=4))
+            return _run(est)
+
+        with pytest.raises(ValueError, match="axis 2"):
+            run(make(sign_method="shape", sign_axes=(0, 2)))
+        run(make(sign_method="shape", sign_axes=(2,), **{key: "moment"}))
 
     @pytest.mark.parametrize("name", list(_ESTIMATORS))
     def test_align_parameter_false_takes_auto_only(self, name):
@@ -758,3 +836,491 @@ class TestFlip:
     def test_errors(self, make, flip, match):
         with pytest.raises(ValueError, match=match):
             _run(make(flip))
+
+
+def _skewness(points, weights):
+    """gamma_i = m3_i / m2_i**1.5 of each axis over the weights."""
+    w = weights / weights.sum()
+    centered = points - w @ points
+    return (w @ centered**3) / (w @ centered**2) ** 1.5
+
+
+def _skewed_cloud(n_dim, seed):
+    """Points whose axis skewness is about (-2, 1, -0.5)[:n_dim]."""
+    rng = np.random.default_rng(seed)
+    shapes = (1.0, 4.0, 16.0)[:n_dim]
+    signs = (-1.0, 1.0, -1.0)[:n_dim]
+    return np.column_stack([s * rng.gamma(k, size=2000) for k, s in zip(shapes, signs)])
+
+
+class TestShapeScores:
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_the_axes_of_largest_skewness_are_made_positive(self, n_dim):
+        points = _skewed_cloud(n_dim, 0)
+        patterns = np.array(proper_sign_patterns(n_dim))
+        scores = _shape_scores(points, np.ones(len(points)), patterns, tol=1e-9)
+        assert scores.sum() == 1
+        gamma = _skewness(points * patterns[scores.argmax()], np.ones(len(points)))
+        # 2D: the axis of largest |gamma|; 3D: the two of largest |gamma|.
+        assert np.all(gamma[: max(1, n_dim - 1)] > 0)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_the_choice_moves_with_the_shape(self, n_dim):
+        points = _skewed_cloud(n_dim, 1)
+        weights = np.ones(len(points))
+        patterns = np.array(proper_sign_patterns(n_dim))
+        kept = patterns[_shape_scores(points, weights, patterns, tol=1e-9).argmax()]
+        for g in patterns:
+            moved = _shape_scores(points * g, weights, patterns, tol=1e-9)
+            np.testing.assert_array_equal(patterns[moved.argmax()], kept * g)
+
+    def test_a_centrally_symmetric_shape_is_decided_by_order_four(self):
+        # Odd moments vanish and, along the principal axes, so do the cross
+        # moments of order 2: only order 4 tells the candidates apart.
+        rng = np.random.default_rng(3)
+        p = rng.standard_normal((300, 3)) @ rng.standard_normal((3, 3))
+        p = np.vstack([p, -p])
+        p = p @ np.linalg.eigh(p.T @ p)[1]
+        weights = np.ones(len(p))
+        patterns = np.array(proper_sign_patterns(3))
+        scores = _shape_scores(p, weights, patterns, tol=1e-9)
+        assert scores.sum() == 1
+        assert _shape_scores(p, weights, patterns, tol=1e-9, max_order=3).sum() == 4
+        kept = patterns[scores.argmax()]
+        for g in patterns:
+            moved = _shape_scores(p * g, weights, patterns, tol=1e-9)
+            np.testing.assert_array_equal(patterns[moved.argmax()], kept * g)
+
+    def test_a_shape_with_every_symmetry_keeps_every_candidate(self):
+        p = np.random.default_rng(4).standard_normal((200, 3))
+        patterns = np.array(proper_sign_patterns(3))
+        symmetric = np.vstack([p * g for g in patterns])
+        scores = _shape_scores(symmetric, np.ones(len(symmetric)), patterns, tol=1e-9)
+        np.testing.assert_array_equal(scores, np.ones(4))
+
+    def test_statistics_at_or_below_tol_decide_nothing(self):
+        points = _skewed_cloud(3, 5)
+        patterns = np.array(proper_sign_patterns(3))
+        scores = _shape_scores(points, np.ones(len(points)), patterns, tol=10.0)
+        np.testing.assert_array_equal(scores, np.ones(4))
+
+    def test_named_axes_are_decided_in_their_order(self):
+        # Skewness about (-2, -1, -0.5): the default makes axes 0 and 1
+        # positive and leaves axis 2 negative; naming (2, 0) makes axes 2 and 0
+        # positive and leaves axis 1 negative.
+        points = -np.abs(_skewed_cloud(3, 6))
+        weights = np.ones(len(points))
+        patterns = np.array(proper_sign_patterns(3))
+        for axes, positive, negative in (((2, 0), [0, 2], 1), (None, [0, 1], 2)):
+            scores = _shape_scores(points, weights, patterns, tol=1e-9, axes=axes)
+            assert scores.sum() == 1
+            gamma = _skewness(points * patterns[scores.argmax()], weights)
+            assert np.all(gamma[positive] > 0) and gamma[negative] < 0
+
+    def test_a_named_axis_at_or_below_tol_passes_to_the_next(self):
+        # |gamma_2| = 0.5 is below tol, and axis 0 decides; the second bit is
+        # left to the hierarchy, whose third order includes the skewness of
+        # axis 1, which was not named.
+        points = -np.abs(_skewed_cloud(3, 7))
+        weights = np.ones(len(points))
+        patterns = np.array(proper_sign_patterns(3))
+        scores = _shape_scores(points, weights, patterns, tol=0.7, axes=(2, 0))
+        assert scores.sum() == 1
+        gamma = _skewness(points * patterns[scores.argmax()], weights)
+        assert gamma[0] > 0 and gamma[1] > 0
+
+
+class TestShapeSampling:
+    def test_dha_tables_reproduce_the_basis_and_its_derivatives(self):
+        radial, d_radial, select, angular, d_angular, _ = _dha_shape_tables(3, 9, 12)
+        x, _ = np.polynomial.legendre.leggauss(9)
+        r, theta = np.meshgrid(
+            (x + 1) / 2, 2 * np.pi * np.arange(12) / 12, indexing="ij"
+        )
+        c = np.random.default_rng(0).standard_normal((3, 16))
+        h = 1e-6
+
+        def basis(dr=0.0, dt=0.0):
+            return _disk_harm_basis_matrix(3, r.ravel() + dr, theta.ravel() + dt) @ c.T
+
+        def separable(rad, ang):
+            return ((rad[None] * c[:, None, :]) @ select @ ang.T).reshape(3, -1).T
+
+        assert_allclose(separable(radial, angular), basis(), atol=1e-13)
+        assert_allclose(
+            separable(d_radial, angular),
+            (basis(dr=h) - basis(dr=-h)) / (2 * h),
+            atol=1e-7,
+        )
+        assert_allclose(
+            separable(radial, d_angular),
+            (basis(dt=h) - basis(dt=-h)) / (2 * h),
+            atol=1e-7,
+        )
+
+    def test_spharm_tables_reproduce_the_basis_and_its_derivatives(self):
+        polar, d_polar, select, azimuthal, d_azimuthal, _ = _spharm_shape_tables(
+            4, 9, 16
+        )
+        x, _ = np.polynomial.legendre.leggauss(9)
+        theta, phi = np.meshgrid(
+            np.arccos(x), 2 * np.pi * np.arange(16) / 16, indexing="ij"
+        )
+        c = np.random.default_rng(1).standard_normal((3, 25))
+        h = 1e-6
+
+        def basis(dt=0.0, dp=0.0):
+            return (
+                _real_sph_harm_basis_matrix(4, theta.ravel() + dt, phi.ravel() + dp)
+                @ c.T
+            )
+
+        def separable(pol, azi):
+            return ((pol[None] * c[:, None, :]) @ select @ azi.T).reshape(3, -1).T
+
+        assert_allclose(separable(polar, azimuthal), basis(), atol=1e-13)
+        assert_allclose(
+            separable(d_polar, azimuthal),
+            (basis(dt=h) - basis(dt=-h)) / (2 * h),
+            atol=1e-7,
+        )
+        assert_allclose(
+            separable(polar, d_azimuthal),
+            (basis(dp=h) - basis(dp=-h)) / (2 * h),
+            atol=1e-7,
+        )
+
+    def test_the_measure_is_the_area(self):
+        # The unit sphere (degree 1 only) has area 4 pi.
+        sphere = np.zeros((3, 4))
+        sphere[:, [3, 1, 2]] = np.eye(3) * np.sqrt(4 * np.pi / 3)  # x, y, z
+        _, weights = _sampled(_spharm_shape_chunks, sphere)
+        assert weights.sum() == pytest.approx(4 * np.pi, rel=1e-12)
+        # The (1, +-1) modes map the disk to (R(r) cos theta, R(r) sin theta)
+        # with R increasing on [0, 1]: a disk of radius R(1).
+        disk = np.zeros((2, 4))
+        disk[0, 3] = disk[1, 1] = 1.0  # m=+1 -> x, m=-1 -> y
+        radius = _disk_harm_basis_matrix(1, np.array([1.0]), np.array([0.0]))[0, 3]
+        _, weights = _sampled(_dha_shape_chunks, disk)
+        assert weights.sum() == pytest.approx(np.pi * radius**2, rel=1e-12)
+
+
+def _in_plane_axis_is_positive(gamma):
+    """The x or y axis of larger |gamma| has gamma > 0 (2D: either axis)."""
+    in_plane = gamma[:2]
+    return in_plane[np.argmax(np.abs(in_plane))] > 0
+
+
+def _odd_outlines(n=3, seed=7):
+    """Closed 2D outlines of odd harmonics only: x(t + pi) = -x(t)."""
+    rng = np.random.default_rng(seed)
+    t = 2 * np.pi * np.arange(200) / 200
+    k = np.array([1, 3, 5])
+    out = []
+    for _ in range(n):
+        c = rng.standard_normal((2, 2, 3)) * np.array([3.0, 0.6, 0.3])
+        X = (c[:, 0] @ np.cos(np.outer(k, t)) + c[:, 1] @ np.sin(np.outer(k, t))).T
+        out.append(np.vstack([X, X[:1]]))
+    return out
+
+
+class TestShape:
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_efa_does_not_depend_on_the_start_point_or_the_pose(self, n_dim):
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim, sign_method="shape")
+        X = _wings() if n_dim == 2 else _curves_3d()
+        out = efa.fit_transform(X)
+        rolled = [_roll(x, 17 + 13 * i) for i, x in enumerate(X)]
+        assert_allclose(efa.fit_transform(rolled), out, atol=1e-9)
+        Q = _random_rotation(n_dim, 3)
+        harmonics = np.ones(2 * n_dim * 7, dtype=bool)
+        harmonics[::7] = False  # the offsets are kept as they are
+        assert_allclose(
+            efa.fit_transform([x @ Q.T for x in X])[:, harmonics],
+            out[:, harmonics],
+            atol=1e-9,
+        )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_efa_makes_the_skewness_positive(self, n_dim):
+        # In 3D the candidates keep the running direction: the axis is x or
+        # y, and the side of the plane that faces +z is the input's.
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=n_dim, sign_method="shape")
+        X = _wings() if n_dim == 2 else _curves_3d()
+        out = efa.fit_transform(X)
+        for row in out:
+            gamma = _skewness(*_sampled(_efa_shape_chunks, row.reshape(n_dim, -1)))
+            assert _in_plane_axis_is_positive(gamma)
+        report = canonical_form_report(efa, out)
+        assert report.label.tolist() == ["canonical"] * len(X)
+
+    def test_efa_a_centrally_symmetric_outline_falls_back_to_codomain(self):
+        # The half turn maps such an outline onto itself. No statistic tells
+        # the two candidates apart.
+        X = _odd_outlines()
+        shape = EllipticFourierAnalysis(n_harmonics=6, sign_method="shape")
+        codomain = EllipticFourierAnalysis(n_harmonics=6, sign_method="codomain")
+        out = shape.fit_transform(X)
+        assert_allclose(out, codomain.fit_transform(X), atol=1e-12)
+
+    def test_efa_3d_reads_cross_moments_of_a_centrally_symmetric_curve(self):
+        # Odd harmonics only: x(t + pi) = -x(t) and every skewness is 0. The
+        # half turn about the normal changes the sign of the xz and yz moments.
+        curves = []
+        rng = np.random.default_rng(8)
+        t = 2 * np.pi * np.arange(240) / 240
+        k = np.array([1, 3, 5])
+        for _ in range(3):
+            c = rng.standard_normal((3, 2, 3)) * np.array([3.0, 0.6, 0.3])
+            X = (c[:, 0] @ np.cos(np.outer(k, t)) + c[:, 1] @ np.sin(np.outer(k, t))).T
+            curves.append(np.vstack([X, X[:1]]))
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=3, sign_method="shape")
+        out = efa.fit_transform(curves)
+        for row in out:
+            gamma = _skewness(*_sampled(_efa_shape_chunks, row.reshape(3, -1)))
+            assert np.all(np.abs(gamma) < 1e-9)
+        Q = _random_rotation(3, 9)
+        harmonics = np.ones(6 * 7, dtype=bool)
+        harmonics[::7] = False
+        assert_allclose(
+            efa.fit_transform([x @ Q.T for x in curves])[:, harmonics],
+            out[:, harmonics],
+            atol=1e-9,
+        )
+        rolled = [_roll(x, 31 + 7 * i) for i, x in enumerate(curves)]
+        assert_allclose(efa.fit_transform(rolled), out, atol=1e-9)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_dha_does_not_depend_on_the_disk_origin_or_the_pose(self, n_dim):
+        dha = DiskHarmonicAnalysis(n_harmonics=3, n_dim=n_dim, sign_method="shape")
+        X, r_theta = _disks(n_dim)
+        out = dha.fit_transform(X, r_theta=r_theta)
+        for alpha in (0.9, 2.5, -1.7):
+            turned = [np.column_stack([rt[:, 0], rt[:, 1] + alpha]) for rt in r_theta]
+            assert_allclose(dha.fit_transform(X, r_theta=turned), out, atol=1e-9)
+        Q = _random_rotation(n_dim, 4)
+        assert_allclose(
+            dha.fit_transform([x @ Q.T for x in X], r_theta=r_theta), out, atol=1e-9
+        )
+        for row in out:
+            gamma = _skewness(*_sampled(_dha_shape_chunks, row.reshape(n_dim, -1)))
+            assert _in_plane_axis_is_positive(gamma)
+        report = canonical_form_report(dha, out)
+        assert report.label.tolist() == ["canonical"] * len(X)
+
+    def test_spharm_does_not_depend_on_the_parameterization_or_the_pose(self):
+        raw = TestSphericalHarmonic._raw()
+        reg = TestSphericalHarmonic._reg(sign_method="shape")
+        out = reg.fit_transform(raw)
+        turned = np.stack(
+            [
+                rotate_spharm_coeffs(c, _random_rotation(3, 10 + i), domain="parameter")
+                for i, c in enumerate(raw)
+            ]
+        )
+        assert_allclose(reg.fit_transform(turned), out, atol=1e-9)
+        posed = rotate_spharm_coeffs(raw, _random_rotation(3, 5), domain="codomain")
+        assert_allclose(reg.fit_transform(posed), out, atol=1e-9)
+        for row in out:
+            gamma = _skewness(*_sampled(_spharm_shape_chunks, row.reshape(3, -1)))
+            assert np.all(gamma[np.argsort(-np.abs(gamma))[:2]] > 0)
+        report = canonical_form_report(reg, out)
+        assert report.label.tolist() == ["canonical"] * len(raw)
+
+    def test_spharm_every_residual_element_gives_the_same_registration(self):
+        # R(h . R(x)) = R(x): the shape, not the input, decides. The whole
+        # orbit of the residual group registers to one element of it.
+        reg = TestSphericalHarmonic._reg(sign_method="shape")
+        registered = reg.fit_transform(TestSphericalHarmonic._raw())
+        for g in proper_sign_patterns(3):
+            moved = rotate_spharm_coeffs(registered, np.diag(g), domain="coupled")
+            assert_allclose(reg.fit_transform(moved), registered, atol=1e-9)
+
+    def test_spharm_reads_cross_moments_of_a_centrally_symmetric_surface(self):
+        # Odd degrees only: x(-p) = -x(p), and every skewness is 0.
+        raw = TestSphericalHarmonic._raw()
+        mat = raw.reshape(len(raw), 3, -1)
+        for l in (0, 2, 4):
+            mat[:, :, l * l : (l + 1) ** 2] = 0.0
+        raw = mat.reshape(len(raw), -1)
+        reg = TestSphericalHarmonic._reg(sign_method="shape")
+        out = reg.fit_transform(raw)
+        for row in out:
+            gamma = _skewness(*_sampled(_spharm_shape_chunks, row.reshape(3, -1)))
+            assert np.all(np.abs(gamma) < 1e-9)
+        posed = rotate_spharm_coeffs(raw, _random_rotation(3, 6), domain="codomain")
+        assert_allclose(reg.fit_transform(posed), out, atol=1e-9)
+        turned = rotate_spharm_coeffs(raw, _random_rotation(3, 7), domain="parameter")
+        assert_allclose(reg.fit_transform(turned), out, atol=1e-9)
+
+    def test_a_large_sign_tol_leaves_the_choice_to_codomain(self):
+        # sign_tol is internal; the kernel takes it as an argument.
+        raw = TestSphericalHarmonic._raw()
+
+        def register(row, **kwargs):
+            return _register_spharm_coef(
+                row, 3, "first_order", scale=False, scale_method=None, **kwargs
+            )[0]
+
+        for row in raw:
+            assert_allclose(
+                register(row, sign_method="shape", sign_tol=10.0),
+                register(row, sign_method="codomain"),
+            )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_moment_makes_the_skewness_positive(self, n_dim):
+        # The two axes of largest |gamma| in 3D (the four proper sign
+        # patterns), the one of largest |gamma| in 2D. The pose does not
+        # matter; the start point only to the accuracy of the quadrature,
+        # since moment keeps the input's parameterization.
+        X = _wings() if n_dim == 2 else _curves_3d()
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=n_dim, registration="moment", sign_method="shape"
+        )
+        out = efa.fit_transform(X)
+        for row in out:
+            gamma = _skewness(*_sampled(_efa_shape_chunks, row.reshape(n_dim, -1)))
+            assert np.all(gamma[np.argsort(-np.abs(gamma))[: max(1, n_dim - 1)]] > 0)
+        Q = _random_rotation(n_dim, 3)
+        assert_allclose(efa.fit_transform([x @ Q.T for x in X]), out, atol=1e-12)
+        raw = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=n_dim, registration=None
+        ).fit_transform(X)
+        rolled_X = [_roll(x, 17 + 13 * i) for i, x in enumerate(X)]
+        raw_rolled = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=n_dim, registration=None
+        ).fit_transform(rolled_X)
+        out_rolled = efa.fit_transform(rolled_X)
+
+        def rotation(a, b):
+            a = a.reshape(n_dim, -1)[:, 1:]
+            b = b.reshape(n_dim, -1)[:, 1:]
+            u, _, vt = np.linalg.svd(b @ a.T)
+            return u @ vt  # what moment applied, up to the scale
+
+        for a, b, a_r, b_r in zip(raw, out, raw_rolled, out_rolled):
+            assert_allclose(rotation(a_r, b_r), rotation(a, b), atol=1e-8)
+
+    def test_moment_spharm_does_not_depend_on_the_pose(self):
+        raw = TestSphericalHarmonic._raw()
+        reg = SphericalHarmonicRegistration(method="moment", sign_method="shape")
+        out = reg.fit_transform(raw)
+        posed = rotate_spharm_coeffs(raw, _random_rotation(3, 5), domain="codomain")
+        assert_allclose(reg.fit_transform(posed), out, atol=1e-12)
+        for row in out:
+            gamma = _skewness(*_sampled(_spharm_shape_chunks, row.reshape(3, -1)))
+            assert np.all(gamma[np.argsort(-np.abs(gamma))[:2]] > 0)
+
+
+class TestSignAxes:
+    def test_efa_decides_by_the_named_axis(self):
+        # The wings' skewness is large along y and small along x (the major
+        # axis); naming x decides by the direction of the major axis.
+        X = _wings()
+        named = EllipticFourierAnalysis(
+            n_harmonics=6, sign_method="shape", sign_axes=(0,)
+        )
+        out = named.fit_transform(X)
+        default = EllipticFourierAnalysis(
+            n_harmonics=6, sign_method="shape"
+        ).fit_transform(X)
+        for row, row_default in zip(out, default):
+            gamma = _skewness(*_sampled(_efa_shape_chunks, row.reshape(2, -1)))
+            assert gamma[0] > 0
+            assert abs(gamma[0]) < abs(gamma[1])
+        assert not np.allclose(out, default)
+        rolled = [_roll(x, 17 + 13 * i) for i, x in enumerate(X)]
+        assert_allclose(named.fit_transform(rolled), out, atol=1e-9)
+
+    def test_efa_3d_decides_by_the_named_in_plane_axis(self):
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6, n_dim=3, sign_method="shape", sign_axes=(1,)
+        )
+        for row in efa.fit_transform(_curves_3d()):
+            assert _skewness(*_sampled(_efa_shape_chunks, row.reshape(3, -1)))[1] > 0
+
+    def test_dha_decides_by_the_named_axis(self):
+        X, r_theta = _disks(3)
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=3, n_dim=3, sign_method="shape", sign_axes=(1,)
+        )
+        out = dha.fit_transform(X, r_theta=r_theta)
+        for row in out:
+            assert _skewness(*_sampled(_dha_shape_chunks, row.reshape(3, -1)))[1] > 0
+        turned = [np.column_stack([rt[:, 0], rt[:, 1] + 2.5]) for rt in r_theta]
+        assert_allclose(dha.fit_transform(X, r_theta=turned), out, atol=1e-9)
+
+    def test_spharm_decides_by_the_named_axes(self):
+        raw = TestSphericalHarmonic._raw()
+        reg = TestSphericalHarmonic._reg(sign_method="shape", sign_axes=(0, 2))
+        out = reg.fit_transform(raw)
+        for row in out:
+            gamma = _skewness(*_sampled(_spharm_shape_chunks, row.reshape(3, -1)))
+            assert gamma[0] > 0 and gamma[2] > 0
+        turned = rotate_spharm_coeffs(raw, _random_rotation(3, 7), domain="parameter")
+        assert_allclose(reg.fit_transform(turned), out, atol=1e-9)
+        posed = rotate_spharm_coeffs(raw, _random_rotation(3, 8), domain="codomain")
+        assert_allclose(reg.fit_transform(posed), out, atol=1e-9)
+
+    def test_moment_decides_by_the_named_principal_axes(self):
+        X = _curves_3d()
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6,
+            n_dim=3,
+            registration="moment",
+            sign_method="shape",
+            sign_axes=(2, 1),
+        )
+        for row in efa.fit_transform(X):
+            gamma = _skewness(*_sampled(_efa_shape_chunks, row.reshape(3, -1)))
+            assert gamma[2] > 0 and gamma[1] > 0
+
+    def test_other_sign_methods_ignore_sign_axes(self):
+        X = _wings()
+        for sign_method in ("parameter", "codomain"):
+            with_axes = EllipticFourierAnalysis(
+                n_harmonics=6, sign_method=sign_method, sign_axes=(1,)
+            )
+            without = EllipticFourierAnalysis(n_harmonics=6, sign_method=sign_method)
+            np.testing.assert_array_equal(
+                with_axes.fit_transform(X), without.fit_transform(X)
+            )
+
+
+class TestChunks:
+    @pytest.mark.parametrize("n_rows, n_columns", [(10, 7), (3, 10**6), (1000, 1)])
+    def test_the_slices_cover_each_row_once(self, n_rows, n_columns, monkeypatch):
+        monkeypatch.setattr(registration, "_SHAPE_CHUNK_NODES", 64)
+        slices = list(node_chunks(n_rows, n_columns))
+        covered = np.concatenate([np.arange(n_rows)[s] for s in slices])
+        np.testing.assert_array_equal(covered, np.arange(n_rows))
+        for s in slices:
+            assert (s.stop - s.start) * n_columns <= max(64, n_columns)
+
+    @pytest.mark.parametrize(
+        "chunks, mat",
+        [
+            (_efa_shape_chunks, np.random.default_rng(0).standard_normal((2, 14))),
+            (_efa_shape_chunks, np.random.default_rng(1).standard_normal((3, 14))),
+            (_dha_shape_chunks, np.random.default_rng(2).standard_normal((3, 16))),
+            (_spharm_shape_chunks, np.random.default_rng(3).standard_normal((3, 16))),
+        ],
+        ids=["efa2d", "efa3d", "dha", "spharm"],
+    )
+    def test_the_statistics_do_not_depend_on_the_chunks(self, chunks, mat, monkeypatch):
+        def statistics():
+            grid = _ShapeGrid(lambda: chunks(mat, 2 * _SHAPE_REFINE))
+            return np.concatenate(
+                [grid.gamma] + [grid.moments(k)[1] for k in (2, 3, 4)]
+            )
+
+        whole = statistics()
+        monkeypatch.setattr(registration, "_SHAPE_CHUNK_NODES", 97)
+        assert_allclose(statistics(), whole, atol=1e-13)
+        # Against centring first, on all the nodes at once.
+        points, weights = map(np.concatenate, zip(*chunks(mat, 2 * _SHAPE_REFINE)))
+        w = weights / weights.sum()
+        centered = points - w @ points
+        unit = centered / np.sqrt(w @ centered**2)
+        assert_allclose(whole[: mat.shape[0]], w @ unit**3, atol=1e-13)

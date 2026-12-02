@@ -32,7 +32,7 @@ class TestMomentFrame:
     def test_orthonormal_and_proper(self):
         rng = np.random.default_rng(1)
         vectors = rng.standard_normal((60, 3))
-        Q, size, w = moment_frame(vectors)
+        Q, size, w, _ = moment_frame(vectors)
 
         assert_allclose(Q.T @ Q, np.eye(3), atol=1e-10)
         assert np.linalg.det(Q) == pytest.approx(1.0, abs=1e-10)
@@ -46,7 +46,7 @@ class TestMomentFrame:
         # made proper by flipping the least-significant axis.
         rng = np.random.default_rng(2)
         vectors = rng.standard_normal((60, 3))
-        Q, _, _ = moment_frame(vectors)
+        Q, *_ = moment_frame(vectors)
         assert_allclose(Q.T @ Q, np.eye(3), atol=1e-10)
         assert np.linalg.det(Q) == pytest.approx(1.0, abs=1e-10)
 

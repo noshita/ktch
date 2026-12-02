@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import warnings
+from functools import lru_cache
 
 import numpy as np
 import numpy.typing as npt
@@ -33,18 +34,23 @@ from sklearn.utils.parallel import Parallel, delayed
 from ._elliptic_fourier_analysis import _zero_area_message, rotation_matrix_2d
 from ._registration import (
     _DEGREE1_RATIO_TOL,
+    _SIGN_TOL,
     SampleRecord,
     call_for_sample,
     choose_candidate,
+    even_node_count,
     first_order_polar_frame,
     flip_parts,
     moment_register,
     negligible_size,
+    node_chunks,
     running_direction,
+    shape_choice,
     shift_score,
     sign_route,
     validate_flip,
     validate_registration,
+    validate_sign_axes,
     warn_mixed_directions,
 )
 
@@ -99,7 +105,7 @@ class DiskHarmonicAnalysis(
         lie in the xy plane. A first-order ellipse that is a segment
         (semi-axis ratio at most 1e-12) raises ``ValueError``. A 2D call whose
         disks run in both directions warns once.
-    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the first-order modes cannot tell apart (the
         residual group: in 2D the half turn, codomain ``-I`` with the disk
@@ -107,17 +113,46 @@ class DiskHarmonicAnalysis(
         disk's orientation). ``"parameter"``: the candidate that turns the
         disk least, then ``"codomain"``. ``"codomain"``: the candidate whose
         codomain rotation is nearest the identity (nearest the input's pose).
-        ``"auto"``: ``"parameter"`` for ``"first_order"``; the skewness of
-        the coefficient projections for ``"moment"``. With ``"moment"``,
-        ``"parameter"`` takes the signs whose codomain rotation is nearest the
-        one ``align_parameter=False`` applies (the rotation nearest the
+        ``"shape"``: the candidate that makes the surface's skewness
+        ``gamma_i = m3_i / m2_i**1.5`` positive along a registered axis, with
+        the moments taken over the area of the smooth surface of the fitted
+        modes; the axis is the one of largest ``|gamma|`` among those the
+        candidates change (in 3D, x or y: the side of the surface that faces
+        +z follows the disk's orientation and is kept). An axis whose
+        ``|gamma|`` is at most 1e-9 decides nothing; cross moments of order 2
+        to 4 decide what the skewness leaves open, then ``"codomain"``. It
+        depends on neither the disk origin nor the pose. ``"auto"``:
+        ``"parameter"`` for ``"first_order"``; the skewness of the
+        coefficient projections for ``"moment"``. Candidates still tied keep
+        the current choice (for ``"moment"``, each axis with its
+        largest-magnitude component positive). With ``"moment"``,
+        ``"shape"`` reads the surface along the principal axes and, in 3D,
+        decides the two axes of largest ``|gamma|``, and ``"parameter"`` takes
+        the signs whose codomain rotation is nearest the one
+        ``align_parameter=False`` applies (the rotation nearest the
         first-order modes). The output is then as near as ``"moment"``
         allows to the frame the input's parameterization carries. A clockwise
-        2D disk is decided too, and keeps its orientation. Candidates still
-        tied keep the current choice (for ``"moment"``, each axis with its
-        largest-magnitude component positive). With ``align_parameter=False``
-        nothing is chosen, and values other than ``"auto"`` raise
-        ``ValueError``.
+        2D disk is decided too, and keeps its orientation. With
+        ``align_parameter=False`` nothing is chosen, and values other than
+        ``"auto"`` raise ``ValueError``.
+
+        ``"shape"`` integrates on a grid of 16 times the smallest node
+        counts.
+    sign_axes : sequence of int or None, default=None
+        The axes whose skewness ``sign_method="shape"`` makes positive, in the
+        order it tries them, for when there is a biological reason to decide
+        by a given axis (the direction of the major axis: ``(0,)``). An axis
+        whose ``|gamma|`` is at most 1e-9 decides nothing and the next is tried;
+        what the named axes leave open goes to the cross moments, whose third
+        order includes the skewness of the axes not named, then to
+        ``"codomain"``. ``None`` takes the axes in descending ``|gamma|``. The
+        axes are the registered ones (x along the major axis of the
+        first-order ellipse) for ``"first_order"``, and the principal axes in
+        descending variance for ``"moment"``. For ``"first_order"`` in 3D,
+        axis 2 (the normal of the ellipse's plane) raises ``ValueError``: the
+        side that faces +z follows the disk's orientation. With the other
+        values of ``sign_method`` it has no effect (its value is still
+        checked).
     flip : sequence of int or None, default=None
         An element of the residual group applied to the registration that
         ``sign_method`` chose, named by the signs it puts on the codomain axes
@@ -126,11 +161,12 @@ class DiskHarmonicAnalysis(
         -1)`` and ``(-1, 1, -1)`` turn the surface over (they reverse the
         disk, ``theta -> -theta``). With ``sign_method="codomain"``, and with
         ``"parameter"`` for ``"first_order"``, applying the same ``flip``
-        twice gives back the registration without it. With ``"parameter"`` for
-        ``"moment"``, whose anchor the codomain signs do not move, it gives
-        the result of applying it once. An odd number of -1 has no element
-        when ``reflect=False`` and raises ``ValueError``, as does any value
-        with ``align_parameter=False``.
+        twice gives back the registration without it. With ``"shape"``, which
+        reads the shape and so chooses the same for every candidate, and with
+        ``"parameter"`` for ``"moment"``, whose anchor the codomain signs do
+        not move, it gives the result of applying it once. An odd number of -1
+        has no element when ``reflect=False`` and raises ``ValueError``, as
+        does any value with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -215,6 +251,7 @@ class DiskHarmonicAnalysis(
         verbose=0,
         *,
         sign_method="auto",
+        sign_axes=None,
         flip=None,
     ):
         self.n_harmonics = n_harmonics
@@ -224,6 +261,7 @@ class DiskHarmonicAnalysis(
         self.scale_method = scale_method
         self.align_parameter = align_parameter
         self.sign_method = sign_method
+        self.sign_axes = sign_axes
         self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
@@ -252,8 +290,10 @@ class DiskHarmonicAnalysis(
             allow_first_order=True,
             reflect=self.reflect,
             sign_method=self.sign_method,
+            sign_axes=self.sign_axes,
             align_parameter=self.align_parameter,
             flip=self.flip,
+            normal_axis_kept=self.n_dim == 3,
         )
 
     def _register(self, coef_flat):
@@ -280,6 +320,8 @@ class DiskHarmonicAnalysis(
                     _first_order_block(mat) if self.n_harmonics >= 1 else None
                 ),
                 flip=validate_flip(self.flip, method, n_dim=self.n_dim),
+                sign_axes=validate_sign_axes(self.sign_axes, method, n_dim=self.n_dim),
+                sample_shape=_dha_shape_chunks,
             )
         if method == "first_order":
             return self._first_order_register(coef_flat)
@@ -302,7 +344,8 @@ class DiskHarmonicAnalysis(
         coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
             Registered flat coefficients.
         record : SampleRecord
-            The running direction of a 2D input.
+            The running direction of a 2D input, and how ``sign_method``
+            chose the end of the major axis.
         """
         n_dim = self.n_dim
         n_max = self.n_harmonics
@@ -319,7 +362,7 @@ class DiskHarmonicAnalysis(
             return n * n + n + m
 
         m1 = _first_order_block(mat)
-        record = SampleRecord(direction=running_direction(m1) if n_dim == 2 else 0)
+        direction = running_direction(m1) if n_dim == 2 else 0
 
         if not self.align_parameter:
             rotation, sigma = first_order_polar_frame(
@@ -328,7 +371,7 @@ class DiskHarmonicAnalysis(
             s = self._first_order_scale(sigma[0], sigma[1])
             out = (rotation @ mat) / s
             out[:, _idx(0, 0)] = 0.0  # translation
-            return out.ravel(), record
+            return out.ravel(), SampleRecord(direction=direction)
 
         omega_inv, theta0, a, b = _first_order_frame(
             mat[:, _idx(1, 1)],
@@ -342,6 +385,20 @@ class DiskHarmonicAnalysis(
                 "registration='moment' or None."
             )
 
+        s = self._first_order_scale(a, b)
+
+        def _apply(omega_inv, theta0):
+            out = np.zeros_like(mat)
+            for n in range(n_max + 1):
+                out[:, _idx(n, 0)] = (omega_inv @ mat[:, _idx(n, 0)]) / s
+                for mm in range(1, n + 1):
+                    c_nm = np.column_stack([mat[:, _idx(n, mm)], mat[:, _idx(n, -mm)]])
+                    r_phase = rotation_matrix_2d(mm * theta0)
+                    c_norm = (omega_inv @ c_nm @ r_phase) / s
+                    out[:, _idx(n, mm)] = c_norm[:, 0]
+                    out[:, _idx(n, -mm)] = c_norm[:, 1]
+            return out
+
         # The residual group of the first-order modes that keeps the disk's
         # orientation: the identity and the half turn (codomain -I in 2D, the
         # half turn about the normal in 3D, with the disk turned by pi), which
@@ -352,7 +409,18 @@ class DiskHarmonicAnalysis(
             "codomain": [np.trace(omega_inv), np.trace(half_turn @ omega_inv)],
         }
         sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
-        if choose_candidate(scores, sign_route(sign_method)).index == 1:
+        if sign_method == "shape":
+            first = _apply(omega_inv, theta0)
+            scores["shape"] = shape_choice(
+                lambda refine: _dha_shape_chunks(first, refine),
+                [np.ones(n_dim), np.diag(half_turn)],
+                tol=_SIGN_TOL,
+                axes=validate_sign_axes(
+                    self.sign_axes, "first_order", n_dim=n_dim, normal_axis_kept=True
+                ),
+            )
+        choice = choose_candidate(scores, sign_route(sign_method))
+        if choice.index == 1:
             omega_inv = half_turn @ omega_inv
             theta0 = theta0 + np.pi
         # The explicit element: codomain signs, the disk turned by pi, and the
@@ -365,17 +433,7 @@ class DiskHarmonicAnalysis(
             if shift:
                 theta0 = theta0 + np.pi
 
-        s = self._first_order_scale(a, b)
-
-        out = np.zeros_like(mat)
-        for n in range(n_max + 1):
-            out[:, _idx(n, 0)] = (omega_inv @ mat[:, _idx(n, 0)]) / s
-            for mm in range(1, n + 1):
-                c_nm = np.column_stack([mat[:, _idx(n, mm)], mat[:, _idx(n, -mm)]])
-                r_phase = rotation_matrix_2d(mm * theta0)
-                c_norm = (omega_inv @ c_nm @ r_phase) / s
-                out[:, _idx(n, mm)] = c_norm[:, 0]
-                out[:, _idx(n, -mm)] = c_norm[:, 1]
+        out = _apply(omega_inv, theta0)
 
         if reverse:
             for n in range(1, n_max + 1):
@@ -396,7 +454,7 @@ class DiskHarmonicAnalysis(
                 for mm in range(1, n + 1):
                     out[:, _idx(n, -mm)] *= -1
 
-        return out.ravel(), record
+        return out.ravel(), SampleRecord(direction=direction)
 
     def _first_order_scale(self, a, b):
         """The first_order size divisor from the semi-axes ``a >= b``."""
@@ -540,14 +598,12 @@ class DiskHarmonicAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
+        records = [record for _, record in results]
+        method = self._resolve_method()
 
-        if (
-            n_dim == 2
-            and self._resolve_method() == "first_order"
-            and not self.align_parameter
-        ):
+        if n_dim == 2 and method == "first_order" and not self.align_parameter:
             warn_mixed_directions(
-                [record for _, record in results],
+                records,
                 remedy=(
                     "Mirror the specimens that are mirror images, then reverse "
                     "the clockwise disk parameterizations (theta -> -theta)."
@@ -908,22 +964,8 @@ def _disk_harm_basis_matrix(
     ndarray of shape (N, (n_max+1)**2)
         Real-valued design matrix.
     """
-    l_nm_table = _calc_eigenvalues(n_max)
-
-    # Build flat arrays of (n, m) indices for all basis functions
-    n_arr = np.array([n for n in range(n_max + 1) for m in range(-n, n + 1)])
-    m_arr = np.array([m for n in range(n_max + 1) for m in range(-n, n + 1)])
+    n_arr, m_arr, lam, norm = _disk_harm_modes(n_max)
     m_abs_arr = np.abs(m_arr)
-
-    # Eigenvalues and normalization for each (n, m) pair — shape (K,)
-    lam = l_nm_table[n_arr, m_abs_arr]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        norm = np.where(
-            n_arr == 0,
-            1.0 / np.sqrt(np.pi),
-            1.0
-            / np.sqrt(np.pi * (1 - m_abs_arr**2 / lam**2) * jv(m_abs_arr, lam) ** 2),
-        )
 
     # Radial part: J_{|m|}(lambda * r_i) — shape (K, N)
     radial = np.where(
@@ -945,6 +987,143 @@ def _disk_harm_basis_matrix(
 
     # Combine: (K, N) -> transpose to (N, K)
     return (norm[:, None] * radial * angular).T
+
+
+def _disk_harm_modes(n_max):
+    """Degree, order, eigenvalue and normalization of each basis function.
+
+    In the column order of :func:`_disk_harm_basis_matrix`.
+
+    Returns
+    -------
+    n_arr, m_arr : ndarray of shape ((n_max+1)**2,)
+        Radial degree ``n`` and angular order ``m`` of each column.
+    lam : ndarray of shape ((n_max+1)**2,)
+        Eigenvalue ``lambda_{n,|m|}`` (0 for the constant mode).
+    norm : ndarray of shape ((n_max+1)**2,)
+        Normalization ``N_{n,|m|}`` (``1 / sqrt(pi)`` for the constant mode).
+    """
+    l_nm_table = _calc_eigenvalues(n_max)
+    n_arr = np.array([n for n in range(n_max + 1) for m in range(-n, n + 1)])
+    m_arr = np.array([m for n in range(n_max + 1) for m in range(-n, n + 1)])
+    m_abs_arr = np.abs(m_arr)
+    lam = l_nm_table[n_arr, m_abs_arr]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        norm = np.where(
+            n_arr == 0,
+            1.0 / np.sqrt(np.pi),
+            1.0
+            / np.sqrt(np.pi * (1 - m_abs_arr**2 / lam**2) * jv(m_abs_arr, lam) ** 2),
+        )
+    return n_arr, m_arr, lam, norm
+
+
+@lru_cache(maxsize=None)
+def _dha_shape_tables(n_max, n_r, n_theta):
+    """Separable tables of the disk-harmonic basis for ``sign_method="shape"``.
+
+    A basis function is ``N J_|m|(lambda r) A_m(theta)``, and ``A_m`` depends
+    on the order ``m`` only. A surface is therefore evaluated as
+    ``((radial * c) @ select) @ angular.T`` without the full design matrix.
+    The nodes are Gauss-Legendre in ``r`` on ``[0, 1]`` times uniform
+    ``theta``. Read-only arrays shared by all samples.
+
+    Returns
+    -------
+    radial, d_radial : ndarray of shape (n_r, (n_max+1)**2)
+        ``N J_|m|(lambda r)`` and its ``r`` derivative at the radial nodes.
+    select : ndarray of shape ((n_max+1)**2, 2 * n_max + 1)
+        ``select[k, m + n_max] = 1`` for the order ``m`` of column ``k``.
+    angular, d_angular : ndarray of shape (n_theta, 2 * n_max + 1)
+        ``A_m(theta)`` and its derivative at the angular nodes.
+    weights : ndarray of shape (n_r * n_theta,)
+        Quadrature weights of ``dr dtheta``, ``r`` varying slowest.
+    """
+    n_arr, m_arr, lam, norm = _disk_harm_modes(n_max)
+    m_abs = np.abs(m_arr)
+    x, w = np.polynomial.legendre.leggauss(n_r)
+    r = (x + 1.0) / 2.0
+    arg = r[:, None] * lam[None, :]
+    constant = n_arr == 0
+    radial = np.where(constant, 1.0, jv(m_abs, arg)) * norm
+    # J_m' = (J_{m-1} - J_{m+1}) / 2, with J_{-1} = -J_1.
+    d_radial = (
+        np.where(constant, 0.0, 0.5 * lam * (jv(m_abs - 1, arg) - jv(m_abs + 1, arg)))
+        * norm
+    )
+    select = np.zeros((len(m_arr), 2 * n_max + 1))
+    select[np.arange(len(m_arr)), m_arr + n_max] = 1.0
+
+    theta = 2.0 * np.pi * np.arange(n_theta) / n_theta
+    orders = np.arange(-n_max, n_max + 1)
+    mt = theta[:, None] * np.abs(orders)[None, :]
+    root2 = np.sqrt(2.0)
+    angular = np.where(
+        orders == 0, 1.0, np.where(orders > 0, root2 * np.cos(mt), root2 * np.sin(mt))
+    )
+    d_angular = np.where(
+        orders == 0,
+        0.0,
+        np.where(
+            orders > 0,
+            -root2 * np.abs(orders) * np.sin(mt),
+            root2 * np.abs(orders) * np.cos(mt),
+        ),
+    )
+    weights = ((w / 2.0)[:, None] * np.full(n_theta, 2.0 * np.pi / n_theta)).ravel()
+    tables = (radial, d_radial, select, angular, d_angular, weights)
+    for table in tables:
+        table.flags.writeable = False
+    return tables
+
+
+def _dha_shape_chunks(mat, refine):
+    """Points and area weights of a DHA surface for ``sign_method="shape"``.
+
+    The nodes are Gauss-Legendre in ``r`` (``max(3 n_max, 8)`` points) times
+    an even number, at least ``3 n_max + 1``, of uniform ``theta``, both
+    times ``refine``. Turning the disk by pi and reversing it
+    (``theta -> -theta``) map them onto themselves: the candidates of the
+    residual group are read at the same points of the surface. The surface
+    is evaluated a block of ``r`` nodes at a time (:func:`node_chunks`).
+
+    Parameters
+    ----------
+    mat : ndarray of shape (n_dim, (n_max+1)**2)
+        Coefficients per axis, in the column order of
+        :func:`_disk_harm_basis_matrix`. The constant mode, a translation, is
+        not read.
+    refine : int
+        Multiple of the smallest node counts.
+
+    Yields
+    ------
+    points : ndarray of shape (n_chunk, n_dim)
+    weights : ndarray of shape (n_chunk,)
+        Quadrature weights times the area element ``|x_r x x_theta|``
+        (``|det|`` for a 2D codomain).
+    """
+    mat = np.array(mat, dtype=float)
+    mat[:, 0] = 0.0
+    n_dim = mat.shape[0]
+    n_max = int(round(mat.shape[1] ** 0.5)) - 1
+    n_r = max(3 * n_max, 8) * refine
+    n_theta = even_node_count(3 * n_max + 1) * refine
+    radial, d_radial, select, angular, d_angular, weights = _dha_shape_tables(
+        n_max, n_r, n_theta
+    )
+    for rows in node_chunks(n_r, n_theta):
+        # (n_dim, rows, orders)
+        by_order = (radial[rows][None] * mat[:, None, :]) @ select
+        d_by_order = (d_radial[rows][None] * mat[:, None, :]) @ select
+        points = (by_order @ angular.T).reshape(n_dim, -1).T
+        x_r = (d_by_order @ angular.T).reshape(n_dim, -1).T
+        x_theta = (by_order @ d_angular.T).reshape(n_dim, -1).T
+        if n_dim == 2:
+            density = np.abs(x_r[:, 0] * x_theta[:, 1] - x_r[:, 1] * x_theta[:, 0])
+        else:
+            density = np.linalg.norm(np.cross(x_r, x_theta), axis=1)
+        yield points, weights[rows.start * n_theta : rows.stop * n_theta] * density
 
 
 def _cvt_dha_coef_to_list(

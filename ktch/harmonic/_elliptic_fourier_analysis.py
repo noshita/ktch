@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from functools import lru_cache
 
 import numpy as np
 import numpy.typing as npt
@@ -32,18 +33,23 @@ from sklearn.utils.parallel import Parallel, delayed
 from .._warnings import user_stacklevel
 from ._registration import (
     _DEGREE1_RATIO_TOL,
+    _SIGN_TOL,
     REFLECT_NOT_IMPLEMENTED,
     SampleRecord,
     call_for_sample,
     choose_candidate,
+    even_node_count,
     first_order_polar_frame,
     flip_parts,
     moment_register,
     negligible_size,
+    node_chunks,
     running_direction,
+    shape_choice,
     shift_score,
     sign_route,
     validate_flip,
+    validate_sign_axes,
     validate_sign_method,
     validate_values,
     warn_mixed_directions,
@@ -127,7 +133,7 @@ class EllipticFourierAnalysis(
           A 2D call whose outlines run in both directions warns once; orient
           them with :func:`orient_counterclockwise`. ``return_transform`` is
           not yet implemented with ``False``.
-    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
         How ``"first_order"`` (and ``"moment"``) chooses among the
         registrations that the 1st harmonic cannot tell apart (the residual
         group: in 2D the half turn, codomain ``-I`` with the start point
@@ -143,13 +149,44 @@ class EllipticFourierAnalysis(
           running direction.
         - ``"codomain"``: the candidate whose codomain rotation is nearest
           the identity (nearest the input's pose).
+        - ``"shape"``: the candidate that makes the curve's skewness
+          ``gamma_i = m3_i / m2_i**1.5`` positive along a registered axis,
+          with the moments taken over the arc length of the smooth curve of
+          the fitted harmonics. The axis is the one of largest ``|gamma|``
+          among those the candidates change: in 3D, x or y (the side of the
+          curve's plane that faces +z follows the running direction and is
+          kept). An axis whose ``|gamma|`` is at most 1e-9 decides nothing; cross
+          moments of order 2 to 4 decide what the skewness leaves open, then
+          ``"codomain"``. The choice depends on neither the start point nor
+          the pose, and suits outlines whose start points are not
+          homologous.
         - ``"auto"``: ``"parameter"`` for ``"first_order"``; the skewness
           of the coefficient projections for ``"moment"``.
 
         Candidates still tied at the end keep the current choice (for
         ``"moment"``, each axis with its largest-magnitude component
-        positive). With ``align_parameter=False`` nothing is chosen, and
+        positive). With ``"moment"``, ``"shape"`` reads the curve along the
+        principal axes and, in 3D, decides the two axes of largest
+        ``|gamma|``. With ``align_parameter=False`` nothing is chosen, and
         values other than ``"auto"`` raise ``ValueError``.
+
+        ``"shape"`` integrates on a grid of 16 times the smallest node
+        counts.
+    sign_axes : sequence of int or None, default=None
+        The axes whose skewness ``sign_method="shape"`` makes positive, in the
+        order it tries them, for when there is a biological reason to decide
+        by a given axis (the direction of the major axis: ``(0,)``). An axis
+        whose ``|gamma|`` is at most 1e-9 decides nothing and the next is tried;
+        what the named axes leave open goes to the cross moments, whose third
+        order includes the skewness of the axes not named, then to
+        ``"codomain"``. ``None`` takes the axes in descending ``|gamma|``. The
+        axes are the registered ones (x along the major axis of the 1st
+        harmonic ellipse) for ``"first_order"``, and the principal axes in
+        descending variance for ``"moment"``. For ``"first_order"`` in 3D,
+        axis 2 (the normal of the ellipse's plane) raises ``ValueError``: the
+        side that faces +z follows the running direction. With the other
+        values of ``sign_method`` it has no effect (its value is still
+        checked).
     flip : sequence of int or None, default=None
         An element of the residual group applied to the registration that
         ``sign_method`` chose, named by the signs it puts on the codomain axes
@@ -158,11 +195,12 @@ class EllipticFourierAnalysis(
         -1)`` and ``(-1, 1, -1)`` turn the curve over (they reverse the
         running direction). With ``sign_method="codomain"``, and with
         ``"parameter"`` for ``"first_order"``, applying the same ``flip``
-        twice gives back the registration without it. With ``"parameter"`` for
-        ``"moment"``, whose anchor the codomain signs do not move, it gives
-        the result of applying it once. An odd number of -1 has no element
-        when ``reflect=False`` and raises ``ValueError``, as does any value
-        with ``align_parameter=False``.
+        twice gives back the registration without it. With ``"shape"``, which
+        reads the shape and so chooses the same for every candidate, and with
+        ``"parameter"`` for ``"moment"``, whose anchor the codomain signs do
+        not move, it gives the result of applying it once. An odd number of -1
+        has no element when ``reflect=False`` and raises ``ValueError``, as
+        does any value with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -309,6 +347,7 @@ class EllipticFourierAnalysis(
         return_orientation_scale: bool = False,
         *,
         sign_method: str = "auto",
+        sign_axes=None,
         flip=None,
     ):
         self.n_harmonics = n_harmonics
@@ -318,6 +357,7 @@ class EllipticFourierAnalysis(
         self.scale_method = scale_method
         self.align_parameter = align_parameter
         self.sign_method = sign_method
+        self.sign_axes = sign_axes
         self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
@@ -405,7 +445,12 @@ class EllipticFourierAnalysis(
                 f"{sorted(str(m) for m in self._VALID_SCALE_METHODS)}, "
                 f"got '{scale_method}'"
             )
-        validate_values(sign_method=self.sign_method, flip=self.flip, n_dim=self.n_dim)
+        validate_values(
+            sign_method=self.sign_method,
+            sign_axes=self.sign_axes,
+            flip=self.flip,
+            n_dim=self.n_dim,
+        )
         if method is None:
             if return_extras:
                 raise ValueError(
@@ -425,6 +470,9 @@ class EllipticFourierAnalysis(
                 "data (normalization of n-D fields belongs to a separate "
                 "interface)."
             )
+        validate_sign_axes(
+            self.sign_axes, method, n_dim=self.n_dim, normal_axis_kept=self.n_dim == 3
+        )
         validate_flip(
             self.flip, method, n_dim=self.n_dim, align_parameter=self.align_parameter
         )
@@ -567,10 +615,11 @@ class EllipticFourierAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
+        records = [record for _, record in results]
 
         if method == "first_order" and n_dim == 2 and not self.align_parameter:
             warn_mixed_directions(
-                [record for _, record in results],
+                records,
                 remedy=(
                     "Mirror the specimens that are mirror images, then orient "
                     "the outlines with orient_counterclockwise, which agrees "
@@ -684,7 +733,8 @@ class EllipticFourierAnalysis(
             Flat Fourier coefficient vector (see :meth:`_transform_single`).
         record : SampleRecord
             What the registration read from the sample: the running direction
-            of a 2D outline under ``"first_order"``.
+            of a 2D outline under ``"first_order"``, and how ``sign_method``
+            chose the residual-group element.
         """
         n_harmonics = self.n_harmonics
 
@@ -732,6 +782,9 @@ class EllipticFourierAnalysis(
         flip = validate_flip(
             self.flip, method, n_dim=n_dim, align_parameter=self.align_parameter
         )
+        sign_axes = validate_sign_axes(
+            self.sign_axes, method, n_dim=n_dim, normal_axis_kept=n_dim == 3
+        )
 
         if method == "moment":
             if return_extras:
@@ -752,6 +805,8 @@ class EllipticFourierAnalysis(
                 sign_method=self.sign_method,
                 first_order_block=m1,
                 flip=flip,
+                sign_axes=sign_axes,
+                sample_shape=_efa_shape_chunks,
             )
 
         # method == "first_order"
@@ -761,12 +816,12 @@ class EllipticFourierAnalysis(
                 "registration='first_order'."
             )
         m1 = np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
-        record = SampleRecord(direction=running_direction(m1) if n_dim == 2 else 0)
+        direction = running_direction(m1) if n_dim == 2 else 0
         if not self.align_parameter:
             registered = self._polar_frame_register(
                 cos_rows, sin_rows, m1, scale_method
             )
-            return registered, record
+            return registered, SampleRecord(direction=direction)
 
         # New scale_method names map onto the legacy values understood by
         # _normalize_2d/_normalize_3d ("ellipse_area" -> "area").
@@ -775,7 +830,7 @@ class EllipticFourierAnalysis(
         )
         sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
         if n_dim == 2:
-            an, bn, cn, dn, psi, s = self._normalize_2d(
+            an, bn, cn, dn, psi, s, choice = self._normalize_2d(
                 cos_rows[0],
                 sin_rows[0],
                 cos_rows[1],
@@ -783,6 +838,7 @@ class EllipticFourierAnalysis(
                 scale_method=legacy_sm,
                 sign_method=sign_method,
                 flip=flip,
+                sign_axes=sign_axes,
             )
             # A clockwise outline (negative registered first-order y-sine) is
             # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
@@ -806,6 +862,7 @@ class EllipticFourierAnalysis(
                 gamma,
                 phi,
                 s,
+                choice,
             ) = self._normalize_3d(
                 cos_rows[0],
                 sin_rows[0],
@@ -816,6 +873,7 @@ class EllipticFourierAnalysis(
                 scale_method=legacy_sm,
                 sign_method=sign_method,
                 flip=flip,
+                sign_axes=sign_axes,
             )
             rows = [an, bn, cn, dn, en, fn]
             extras = [alpha, beta, gamma, phi, s]
@@ -824,6 +882,7 @@ class EllipticFourierAnalysis(
                 f"registration applies to 2D/3D shape data only; got n_dim={n_dim}."
             )
 
+        record = SampleRecord(direction=direction)
         if return_extras:
             return np.hstack(rows + extras), record
         return np.hstack(rows), record
@@ -879,14 +938,18 @@ class EllipticFourierAnalysis(
         scale_method=None,
         sign_method="parameter",
         flip=None,
+        sign_axes=None,
+        sign_tol=_SIGN_TOL,
     ):
         """Normalize Fourier coefficients.
 
         ``scale_method`` accepts the legacy values ``"area"`` /
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
-        ``sign_method`` (``"parameter"`` or ``"codomain"``) chooses between
-        the two ends of the major axis, and ``flip`` (validated signs or
-        ``None``) applies the half turn after it (see the class docstring).
+        ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
+        ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
+        major axis, and
+        ``flip`` (validated signs or ``None``) applies the half turn after it
+        (see the class docstring).
 
         Todo:
             - [ ] Procrustes alignment -> in coordinate values?
@@ -899,6 +962,9 @@ class EllipticFourierAnalysis(
             Orientation (phase) of the 1st ellipse in radians.
         scale : float
             Scaling factor. semi-major axis length, or area of the 1st ellipse.
+        choice : SignChoice or None
+            How ``sign_method`` chose the end of the major axis (``None`` with
+            ``keep_start_point``).
         """
         a1 = an[1]
         b1 = bn[1]
@@ -946,6 +1012,24 @@ class EllipticFourierAnalysis(
 
         psi = np.arctan2(c_s, a_s)
 
+        def _register(theta, psi):
+            coef_norm_list = []
+            r_psi = rotation_matrix_2d(-psi)
+            for n in range(1, len(an)):
+                r_ntheta = rotation_matrix_2d(n * theta)
+                coef_orig = np.array([[an[n], bn[n]], [cn[n], dn[n]]])
+                coef_norm_tmp = (1 / scale) * np.dot(np.dot(r_psi, coef_orig), r_ntheta)
+                coef_norm_list.append(coef_norm_tmp.reshape(-1))
+
+            coef_norm = np.stack(coef_norm_list)
+            return (
+                np.append(an[0], coef_norm[:, 0]),
+                np.append(bn[0], coef_norm[:, 1]),
+                np.append(cn[0], coef_norm[:, 2]),
+                np.append(dn[0], coef_norm[:, 3]),
+            )
+
+        choice = None
         if keep_start_point:
             theta = 0
         else:
@@ -956,30 +1040,25 @@ class EllipticFourierAnalysis(
                 "parameter": [shift_score(theta), shift_score(theta + np.pi)],
                 "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
             }
-            half_turns = int(
-                choose_candidate(scores, sign_route(sign_method)).index == 1
-            )
+            if sign_method == "shape":
+                An, Bn, Cn, Dn = _register(theta, psi)
+                mat = np.array([np.append(An, Bn), np.append(Cn, Dn)])
+                scores["shape"] = shape_choice(
+                    lambda refine: _efa_shape_chunks(mat, refine),
+                    [[1.0, 1.0], [-1.0, -1.0]],
+                    tol=sign_tol,
+                    axes=sign_axes,
+                )
+            choice = choose_candidate(scores, sign_route(sign_method))
+            half_turns = int(choice.index == 1)
             if flip is not None and flip[0] < 0:
                 half_turns += 1
             if half_turns % 2:
                 theta = theta + np.pi
                 psi = math.remainder(psi + np.pi, 2.0 * np.pi)
 
-        coef_norm_list = []
-        r_psi = rotation_matrix_2d(-psi)
-        for n in range(1, len(an)):
-            r_ntheta = rotation_matrix_2d(n * theta)
-            coef_orig = np.array([[an[n], bn[n]], [cn[n], dn[n]]])
-            coef_norm_tmp = (1 / scale) * np.dot(np.dot(r_psi, coef_orig), r_ntheta)
-            coef_norm_list.append(coef_norm_tmp.reshape(-1))
-
-        coef_norm = np.stack(coef_norm_list)
-        An = np.append(an[0], coef_norm[:, 0])
-        Bn = np.append(bn[0], coef_norm[:, 1])
-        Cn = np.append(cn[0], coef_norm[:, 2])
-        Dn = np.append(dn[0], coef_norm[:, 3])
-
-        return An, Bn, Cn, Dn, psi, scale
+        An, Bn, Cn, Dn = _register(theta, psi)
+        return An, Bn, Cn, Dn, psi, scale, choice
 
     def _inverse_transform_single(self, X_transformed, t_num=100):
         coef_array = np.asarray(X_transformed, dtype=float)
@@ -1058,15 +1137,18 @@ class EllipticFourierAnalysis(
         scale_method=None,
         sign_method="parameter",
         flip=None,
+        sign_axes=None,
+        sign_tol=_SIGN_TOL,
     ):
         """Normalize 3D EFA coefficients.
 
         ``scale_method`` accepts the legacy values ``"area"`` /
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
-        ``sign_method`` (``"parameter"`` or ``"codomain"``) chooses between
-        the two ends of the major axis, keeping the running direction, and
-        ``flip`` (validated signs or ``None``) applies its element after it
-        (see the class docstring).
+        ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
+        ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
+        major axis, keeping
+        the running direction, and ``flip`` (validated signs or ``None``)
+        applies its element after it (see the class docstring).
 
         Applies the 3-step normalization algorithm:
         1. Rescaling by a scale factor determined by ``scale_method``
@@ -1094,6 +1176,8 @@ class EllipticFourierAnalysis(
         scale : float
             Scaling factor. ``sqrt(pi * a1 * b1)`` when ``norm_method="area"``,
             or ``a1`` when ``norm_method="semi_major_axis"``.
+        choice : SignChoice
+            How ``sign_method`` chose the end of the major axis.
 
         Notes
         -----
@@ -1133,6 +1217,61 @@ class EllipticFourierAnalysis(
         # angles loses precision near beta = 0 or pi.
         Omega1 = frame1
 
+        def _register(Omega1, phi1):
+            Omega1_inv = Omega1.T
+            n_harmonics = len(an) - 1
+            An = np.empty_like(an)
+            Bn = np.empty_like(bn)
+            Cn = np.empty_like(cn)
+            Dn = np.empty_like(dn)
+            En = np.empty_like(en)
+            Fn = np.empty_like(fn)
+
+            An[0] = an[0]
+            Bn[0] = bn[0]
+            Cn[0] = cn[0]
+            Dn[0] = dn[0]
+            En[0] = en[0]
+            Fn[0] = fn[0]
+
+            for k in range(1, n_harmonics + 1):
+                # Build 3x2 coefficient matrix
+                # C_k = [[an_k, bn_k], [cn_k, dn_k], [en_k, fn_k]]
+                C_k = np.array(
+                    [
+                        [an[k], bn[k]],
+                        [cn[k], dn[k]],
+                        [en[k], fn[k]],
+                    ]
+                )
+
+                # 3. Phase rotation uses k*phi1 for harmonic k
+                # Removing phase phi1 means substituting t -> t + phi1:
+                #   new_xc = xc*cos(k*phi1) + xs*sin(k*phi1)
+                #   new_xs = -xc*sin(k*phi1) + xs*cos(k*phi1)
+                # In matrix form: C_k @ R(-k*phi1) where R is the standard
+                # rotation matrix
+                angle_k = k * phi1
+                cos_k = np.cos(angle_k)
+                sin_k = np.sin(angle_k)
+                R_phase_k = np.array(
+                    [
+                        [cos_k, sin_k],
+                        [-sin_k, cos_k],
+                    ]
+                )
+
+                # Apply: C'_k = (1/scale) * Omega1_inv @ C_k @ R_phase_k
+                C_norm = (1.0 / scale) * Omega1_inv @ C_k @ R_phase_k
+
+                An[k] = C_norm[0, 0]
+                Bn[k] = C_norm[0, 1]
+                Cn[k] = C_norm[1, 0]
+                Dn[k] = C_norm[1, 1]
+                En[k] = C_norm[2, 0]
+                Fn[k] = C_norm[2, 1]
+            return An, Bn, Cn, Dn, En, Fn
+
         # The residual group of degree 1 that keeps the running direction: the
         # identity and the half turn about the normal (start point moved by
         # pi), which takes the other end of the major axis.
@@ -1141,7 +1280,17 @@ class EllipticFourierAnalysis(
             "parameter": [shift_score(phi1), shift_score(phi1 + np.pi)],
             "codomain": [np.trace(Omega1), np.trace(Omega1 @ half_turn)],
         }
-        if choose_candidate(scores, sign_route(sign_method)).index == 1:
+        if sign_method == "shape":
+            An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
+            mat = np.array([np.append(An, Bn), np.append(Cn, Dn), np.append(En, Fn)])
+            scores["shape"] = shape_choice(
+                lambda refine: _efa_shape_chunks(mat, refine),
+                [[1.0, 1.0, 1.0], [-1.0, -1.0, 1.0]],
+                tol=sign_tol,
+                axes=sign_axes,
+            )
+        choice = choose_candidate(scores, sign_route(sign_method))
+        if choice.index == 1:
             Omega1 = Omega1 @ half_turn
             phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
             alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
@@ -1154,63 +1303,13 @@ class EllipticFourierAnalysis(
             if shift:
                 phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
             alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
-        Omega1_inv = Omega1.T
 
-        n_harmonics = len(an) - 1
-        An = np.empty_like(an)
-        Bn = np.empty_like(bn)
-        Cn = np.empty_like(cn)
-        Dn = np.empty_like(dn)
-        En = np.empty_like(en)
-        Fn = np.empty_like(fn)
-
-        An[0] = an[0]
-        Bn[0] = bn[0]
-        Cn[0] = cn[0]
-        Dn[0] = dn[0]
-        En[0] = en[0]
-        Fn[0] = fn[0]
-
-        for k in range(1, n_harmonics + 1):
-            # Build 3x2 coefficient matrix
-            # C_k = [[an_k, bn_k], [cn_k, dn_k], [en_k, fn_k]]
-            C_k = np.array(
-                [
-                    [an[k], bn[k]],
-                    [cn[k], dn[k]],
-                    [en[k], fn[k]],
-                ]
-            )
-
-            # 3. Phase rotation uses k*phi1 for harmonic k
-            # Removing phase phi1 means substituting t -> t + phi1:
-            #   new_xc = xc*cos(k*phi1) + xs*sin(k*phi1)
-            #   new_xs = -xc*sin(k*phi1) + xs*cos(k*phi1)
-            # In matrix form: C_k @ R(-k*phi1) where R is the standard rotation matrix
-            angle_k = k * phi1
-            cos_k = np.cos(angle_k)
-            sin_k = np.sin(angle_k)
-            R_phase_k = np.array(
-                [
-                    [cos_k, sin_k],
-                    [-sin_k, cos_k],
-                ]
-            )
-
-            # Apply: C'_k = (1/scale) * Omega1_inv @ C_k @ R_phase_k
-            C_norm = (1.0 / scale) * Omega1_inv @ C_k @ R_phase_k
-
-            An[k] = C_norm[0, 0]
-            Bn[k] = C_norm[0, 1]
-            Cn[k] = C_norm[1, 0]
-            Dn[k] = C_norm[1, 1]
-            En[k] = C_norm[2, 0]
-            Fn[k] = C_norm[2, 1]
+        An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
 
         if reverse:  # t -> -t: the sine coefficients change sign
             Bn[1:], Dn[1:], Fn[1:] = -Bn[1:], -Dn[1:], -Fn[1:]
 
-        return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale
+        return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale, choice
 
     ###########################################################
     #
@@ -1656,6 +1755,56 @@ def _ellipse_euler_zxz(frame: np.ndarray) -> tuple[float, float, float]:
         alpha = float(np.arctan2(o13 / sin_beta, -o23 / sin_beta))
 
     return alpha, beta, gamma
+
+
+@lru_cache(maxsize=None)
+def _efa_shape_tables(n_harmonics, n_nodes):
+    """``cos(n t)``, ``sin(n t)`` and their ``t`` derivatives, ``n = 1..N``.
+
+    At ``n_nodes`` uniform nodes ``t_k = 2 pi k / n_nodes``, as read-only
+    arrays of shape ``(n_nodes, N)`` shared by all samples.
+    """
+    t = 2.0 * np.pi * np.arange(n_nodes) / n_nodes
+    n = np.arange(1, n_harmonics + 1)
+    angle = np.outer(t, n)
+    cos, sin = np.cos(angle), np.sin(angle)
+    tables = (cos, sin, -n * sin, n * cos)
+    for table in tables:
+        table.flags.writeable = False
+    return tables
+
+
+def _efa_shape_chunks(mat, refine):
+    """Points and arc-length weights of an EFA curve for ``sign_method="shape"``.
+
+    The nodes are an even number, at least ``3 N + 1``, of uniform ``t``,
+    times ``refine``. A half turn of the start point (``t -> t + pi``) and a
+    reversal (``t -> -t``) map them onto themselves: the candidates of the
+    residual group are read at the same points of the curve.
+
+    Parameters
+    ----------
+    mat : ndarray of shape (n_dim, 2 * (n_harmonics + 1))
+        Per axis ``[cos_0..cos_N, sin_0..sin_N]``; the offsets are not read.
+    refine : int
+        Multiple of the smallest node count.
+
+    Yields
+    ------
+    points : ndarray of shape (n_chunk, n_dim)
+    weights : ndarray of shape (n_chunk,)
+        The speed ``|x'(t)|``: with the uniform nodes, the arc-length measure.
+    """
+    mat = np.asarray(mat, dtype=float)
+    n_harmonics = mat.shape[1] // 2 - 1
+    n_nodes = even_node_count(3 * n_harmonics + 1) * refine
+    cos, sin, d_cos, d_sin = _efa_shape_tables(n_harmonics, n_nodes)
+    cos_coef = mat[:, 1 : n_harmonics + 1]
+    sin_coef = mat[:, n_harmonics + 2 :]
+    for rows in node_chunks(n_nodes, 1):
+        points = cos[rows] @ cos_coef.T + sin[rows] @ sin_coef.T
+        velocity = d_cos[rows] @ cos_coef.T + d_sin[rows] @ sin_coef.T
+        yield points, np.linalg.norm(velocity, axis=1)
 
 
 def _cse(dx: np.ndarray, dt: np.ndarray, n_harmonics: int) -> np.ndarray:
