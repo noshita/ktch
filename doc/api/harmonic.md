@@ -23,6 +23,18 @@
    harmonic.SphericalHarmonicRegistration
 ```
 
+## Warnings
+
+```{eval-rst}
+.. currentmodule:: ktch
+
+.. autosummary::
+   :toctree: generated/
+   :template: base.rst
+
+   harmonic.SignAmbiguityWarning
+```
+
 ## Functions
 
 ```{eval-rst}

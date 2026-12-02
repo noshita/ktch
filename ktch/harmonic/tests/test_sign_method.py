@@ -390,6 +390,7 @@ class TestMoment:
         )
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
+            warnings.filterwarnings("ignore", "1 of 1 samples|2 of 2 samples")
             if scale:
                 with pytest.raises(ValueError, match="near-zero centroid size"):
                     reg.fit_transform(X)
@@ -1060,7 +1061,8 @@ class TestShape:
         X = _odd_outlines()
         shape = EllipticFourierAnalysis(n_harmonics=6, sign_method="shape")
         codomain = EllipticFourierAnalysis(n_harmonics=6, sign_method="codomain")
-        out = shape.fit_transform(X)
+        with pytest.warns(UserWarning, match="3 of 3 samples were not decided"):
+            out = shape.fit_transform(X)
         assert_allclose(out, codomain.fit_transform(X), atol=1e-12)
 
     def test_efa_3d_reads_cross_moments_of_a_centrally_symmetric_curve(self):
@@ -1286,6 +1288,31 @@ class TestSignAxes:
             np.testing.assert_array_equal(
                 with_axes.fit_transform(X), without.fit_transform(X)
             )
+
+
+class TestRecordedStage:
+    """Which stage of the route decided, as the sample's record carries it."""
+
+    def test_efa_records_the_stage_that_decided(self):
+        X = _wings(1)[0]
+        for sign_method, stage in (
+            ("auto", "parameter"),
+            ("codomain", "codomain"),
+            ("shape", "skewness"),
+        ):
+            efa = EllipticFourierAnalysis(n_harmonics=6, sign_method=sign_method)
+            assert efa._transform_single_record(X)[1].sign.stage == stage
+
+    def test_a_centrally_symmetric_curve_is_decided_by_cross_moments(self):
+        # Odd harmonics only: every skewness is zero, the xz and yz moments not.
+        rng = np.random.default_rng(8)
+        t = 2 * np.pi * np.arange(240) / 240
+        k = np.array([1, 3, 5])
+        c = rng.standard_normal((3, 2, 3)) * np.array([3.0, 0.6, 0.3])
+        X = (c[:, 0] @ np.cos(np.outer(k, t)) + c[:, 1] @ np.sin(np.outer(k, t))).T
+        efa = EllipticFourierAnalysis(n_harmonics=6, n_dim=3, sign_method="shape")
+        sign = efa._transform_single_record(np.vstack([X, X[:1]]))[1].sign
+        assert (sign.stage, sign.order) == ("hierarchy", 2)
 
 
 class TestChunks:

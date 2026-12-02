@@ -66,11 +66,30 @@ _SIGN_TOL = 1e-9
 _SHAPE_MAX_ORDER = 4
 
 # Multiple of the smallest node counts (those that integrate the cube of a
-# band-limited shape exactly) of the grids of sign_method="shape", which
-# decides on the grid of 2 * _SHAPE_REFINE times them. The density of the
-# shape's own measure is not band-limited, and its integrals converge with
-# the node count rather than being exact.
+# band-limited shape exactly) of the coarse grid of sign_method="shape". The
+# density of the shape's own measure is not band-limited, and its integrals
+# converge with the node count rather than being exact. The rule decides on
+# the grid with twice as many nodes per variable, and the change of its
+# statistics from the coarse grid is their numerical floor. At 8 that change
+# stays below 3e-8 on the shapes of ktch.datasets.
 _SHAPE_REFINE = 8
+
+# Multiple of the numerical floor below which sign_method="shape" does not
+# trust its choice. The margin and the floor are both the largest change of
+# one statistic (L-infinity). A margin above the floor therefore guarantees
+# that the two grids choose the same element, and a margin above twice the
+# floor that the limit does too when each doubling at least halves the
+# change. The factor 3 leaves room over that.
+_SHAPE_FLOOR_MULTIPLE = 3.0
+
+# Doublings of the grid, at most, for a sample whose margin stays below
+# _SHAPE_FLOOR_MULTIPLE floors. A sample still below after one doubling lies
+# at the boundary of the choice itself, which a finer grid only confirms.
+_SHAPE_REFINE_STEPS = 1
+
+# Smallest numerical floor: the rounding of a normalized moment summed over up
+# to millions of nodes, where the two grids agree to the last bits.
+_SHAPE_FLOOR_MIN = 64 * np.finfo(float).eps
 
 # Largest number of quadrature nodes evaluated at once, which bounds the
 # memory of sign_method="shape" whatever the degree.
@@ -533,7 +552,7 @@ def sign_route(sign_method):
 
 @dataclass(frozen=True)
 class SignChoice:
-    """The residual-group element a route chose.
+    """The residual-group element a route chose, and how surely.
 
     Attributes
     ----------
@@ -547,21 +566,46 @@ class SignChoice:
     order : int
         Order of the last moment of the hierarchy that decided (``0``
         otherwise).
+    margin : float
+        Largest change of each quantity the deciding stage compares (the
+        anchor's scores, or the statistics of the shape) under which the
+        choice cannot change: the L-infinity distance to the nearest change.
+        ``0`` at a tie.
+    floor : float
+        Numerical floor of the statistics of the shape (``0`` for the other
+        stages, which do not integrate numerically).
+    fell_back : bool
+        Whether the first anchor of the route left the candidates tied, so
+        that a later anchor or stage 3 chose.
+    certified : bool
+        ``False`` when the statistics of the shape, as far as they decided,
+        are within ``_SHAPE_FLOOR_MULTIPLE`` floors of changing the choice
+        (or of reaching ``sign_tol`` where read as zero) even on the refined
+        grid.
     """
 
     index: int
     stage: str
     order: int = 0
+    margin: float = 0.0
+    floor: float = 0.0
+    fell_back: bool = False
+    certified: bool = True
 
 
 def choose_candidate(scores, route):
-    """The residual-group candidate a route chooses.
+    """The residual-group candidate a route chooses, with its margin.
 
     Each anchor of ``route`` keeps the candidates whose score is within
     ``_TIE_TOL`` of the best among those still left. An anchor thus only
     decides what the previous ones left open. Candidates still tied after the
     route go to stage 3, which takes the first of them: candidates are listed
     with stage 3's choice first.
+
+    The margin of an anchor that scores is half the gap between the best
+    score and the best of those it rejected: the largest change of each score
+    under which the choice cannot change. The ``"shape"`` anchor brings its
+    own margin and floor (:func:`shape_choice`).
 
     Parameters
     ----------
@@ -576,16 +620,35 @@ def choose_candidate(scores, route):
     SignChoice
     """
     remaining = np.arange(len(_score_values(scores[route[0]])))
+    certified = True
     for anchor in route:
         entry = scores[anchor]
         values = _score_values(entry)[remaining]
         kept = values >= values.max() - _TIE_TOL
-        if kept.sum() == 1:
-            if isinstance(entry, ShapeChoice):
-                return SignChoice(int(remaining[kept][0]), entry.stage, entry.order)
-            return SignChoice(int(remaining[kept][0]), anchor)
+        fell_back = anchor != route[0]
+        if isinstance(entry, ShapeChoice):
+            certified = entry.certified
+            if kept.sum() == 1:
+                return SignChoice(
+                    int(remaining[kept][0]),
+                    entry.stage,
+                    entry.order,
+                    entry.margin,
+                    entry.floor,
+                    fell_back,
+                    certified,
+                )
+        elif kept.sum() == 1:
+            margin = (values.max() - values[~kept].max()) / 2.0
+            return SignChoice(
+                int(remaining[kept][0]),
+                anchor,
+                margin=float(margin),
+                fell_back=fell_back,
+                certified=certified,
+            )
         remaining = remaining[kept]
-    return SignChoice(int(remaining[0]), "tie")
+    return SignChoice(int(remaining[0]), "tie", fell_back=True, certified=certified)
 
 
 def _score_values(entry):
@@ -652,15 +715,31 @@ class ShapeChoice:
     order : int
         Order of the last moment of the hierarchy that narrowed them (``0``
         otherwise).
+    margin : float
+        Largest change of each statistic under which the kept candidates
+        cannot change, the statistics read as zero held at zero: the
+        L-infinity distance to the nearest change. ``inf`` when nothing was
+        decided.
+    floor : float
+        Largest change, from the coarser grid to the grid that decided, of
+        the statistics the margin depends on and of those read as zero; at
+        least ``_SHAPE_FLOOR_MIN``.
+    certified : bool
+        Whether the margin is at least ``_SHAPE_FLOOR_MULTIPLE`` floors and
+        each statistic read as zero stays at or below the tolerance when moved
+        by ``_SHAPE_FLOOR_MULTIPLE`` times its own change.
     """
 
     scores: np.ndarray
     stage: str
     order: int
+    margin: float
+    floor: float
+    certified: bool
 
 
 def shape_choice(sample, signs, *, tol, axes=None, max_order=_SHAPE_MAX_ORDER):
-    """Choose among residual-group candidates by the shape.
+    """Choose among residual-group candidates by the shape, with margin and floor.
 
     The statistics are moments of the registered shape over its own measure
     (arc length or surface area). They depend on neither the
@@ -683,7 +762,18 @@ def shape_choice(sample, signs, *, tol, axes=None, max_order=_SHAPE_MAX_ORDER):
        the axes that ``axes`` leaves out.
 
     The rule decides on the grid of ``2 * _SHAPE_REFINE`` times the smallest
-    node counts.
+    node counts, and the change of the statistics from the grid of
+    ``_SHAPE_REFINE`` times is their floor. A choice whose margin is below
+    ``_SHAPE_FLOOR_MULTIPLE`` floors is decided again on a grid twice as fine
+    (``_SHAPE_REFINE_STEPS`` times at most).
+
+    Margin: for each step that narrowed the candidates, the size ``|y|`` of
+    the statistic that decided it, or, when other statistics could have
+    decided the same step in its place, ``(|y| + v) / 2`` with ``v`` the
+    smallest of their values as signed under the chosen candidate (negative
+    for one that favours another candidate); the margin is the smallest over
+    the steps. This is the L-infinity distance from the statistics to the
+    nearest values that change the kept candidates.
 
     Parameters
     ----------
@@ -708,13 +798,27 @@ def shape_choice(sample, signs, *, tol, axes=None, max_order=_SHAPE_MAX_ORDER):
     ShapeChoice
     """
     signs = np.asarray(signs, dtype=float)
-    return _shape_rule(
-        _ShapeGrid(lambda: sample(2 * _SHAPE_REFINE)),
-        signs,
-        tol=tol,
-        axes=axes,
-        max_order=max_order,
-    )
+    grids = {}
+
+    def grid(refine):
+        if refine not in grids:
+            grids[refine] = _ShapeGrid(lambda: sample(refine))
+        return grids[refine]
+
+    refine = _SHAPE_REFINE
+    for _ in range(_SHAPE_REFINE_STEPS + 1):
+        choice = _shape_rule(
+            grid(2 * refine),
+            grid(refine),
+            signs,
+            tol=tol,
+            axes=axes,
+            max_order=max_order,
+        )
+        if choice.certified:
+            break
+        refine *= 2
+    return choice
 
 
 class _ShapeGrid:
@@ -792,53 +896,106 @@ class _ShapeGrid:
         return self.gamma[j] if order == 0 else self.moments(order)[1][j]
 
 
-def _shape_rule(grid, signs, *, tol, axes, max_order):
-    """The rule of :func:`shape_choice` on ``grid``."""
+def _shape_rule(grid, reference, signs, *, tol, axes, max_order):
+    """The rule of :func:`shape_choice` on ``grid``, its floor against ``reference``."""
     keep = np.arange(len(signs))
+    steps, gated = [], []
+    parities = {0: signs}
     order = axes if axes is not None else np.argsort(-np.abs(grid.gamma), kind="stable")
-    keep, decided = _ordered_pass(grid.gamma, signs, keep, tol, order)
-    stage, last = ("skewness", 0) if decided else ("", 0)
+    keep = _ordered_pass(
+        grid.gamma, signs, keep, tol, order, axes is None, 0, steps, gated
+    )
+    stage, last = ("skewness", 0) if steps else ("", 0)
     for k in range(2, max_order + 1):
         if keep.size == 1:
             break
         alphas, mu = grid.moments(k)
         negated = (signs < 0).astype(int) @ alphas.T
-        parity = np.where(negated % 2 == 1, -1.0, 1.0)  # (candidates, moments)
-        keep, decided = _ordered_pass(
-            mu, parity, keep, tol, np.argsort(-np.abs(mu), kind="stable")
+        parities[k] = np.where(negated % 2 == 1, -1.0, 1.0)  # (candidates, moments)
+        n_steps = len(steps)
+        keep = _ordered_pass(
+            mu,
+            parities[k],
+            keep,
+            tol,
+            np.argsort(-np.abs(mu), kind="stable"),
+            True,
+            k,
+            steps,
+            gated,
         )
-        if decided:
+        if len(steps) > n_steps:
             stage, last = "hierarchy", k
+
+    chosen = keep[0]
+    margin = math.inf
+    for key, rivals in steps:
+        size = abs(grid.value(key))
+        if rivals:
+            nearest = min(parities[t[0]][chosen, t[1]] * grid.value(t) for t in rivals)
+            size = (size + nearest) / 2.0
+        # A deciding statistic that falls to tol stops deciding.
+        margin = min(margin, float(size), abs(grid.value(key)) - tol)
+
+    def change(key):
+        return abs(grid.value(key) - reference.value(key))
+
+    involved = [key for key, _ in steps] + [t for _, rivals in steps for t in rivals]
+    floor = max([change(key) for key in involved + gated] + [_SHAPE_FLOOR_MIN])
+    zeros_hold = all(
+        abs(grid.value(key))
+        + _SHAPE_FLOOR_MULTIPLE * max(change(key), _SHAPE_FLOOR_MIN)
+        <= tol
+        for key in gated
+    )
     scores = np.zeros(len(signs))
     scores[keep] = 1.0
-    return ShapeChoice(scores, stage, last)
+    return ShapeChoice(
+        scores,
+        stage,
+        last,
+        margin,
+        float(floor),
+        bool(margin >= _SHAPE_FLOOR_MULTIPLE * floor and zeros_hold),
+    )
 
 
-def _ordered_pass(values, parity, keep, tol, order):
+def _ordered_pass(values, parity, keep, tol, order, rivals, kind, steps, gated):
     """One pass of the sign rule over the statistics ``values`` in ``order``.
 
     Each statistic whose ``parity`` (sign under each candidate) still differs
     among the kept candidates keeps those under which it is positive; one
-    with ``|value| <= tol`` decides nothing.
+    with ``|value| <= tol`` decides nothing and is recorded in ``gated``.
+    Each deciding statistic is appended to ``steps`` with, when ``rivals``,
+    the later statistics above ``tol`` that also tell its kept candidates
+    apart. Statistics are keyed ``(kind, index)``.
 
     Returns
     -------
-    keep : ndarray
+    ndarray
         The kept candidates.
-    decided : bool
-        Whether a statistic narrowed them.
     """
-    decided = False
-    for j in order:
-        j = int(j)
+    order = [int(j) for j in order]
+    for position, j in enumerate(order):
         if keep.size == 1:
             break
         p = parity[keep, j]
-        if np.all(p == p[0]) or abs(values[j]) <= tol:
+        if np.all(p == p[0]):
             continue
+        if abs(values[j]) <= tol:
+            gated.append((kind, j))
+            continue
+        later = []
+        if rivals:
+            later = [
+                (kind, t)
+                for t in order[position + 1 :]
+                if abs(values[t]) > tol
+                and np.any(parity[keep, t] != parity[keep, t][0])
+            ]
+        steps.append(((kind, j), later))
         keep = keep[p * values[j] > 0]
-        decided = True
-    return keep, decided
+    return keep
 
 
 def _monomial_exponents(n_dim, order):
@@ -874,9 +1031,16 @@ class SampleRecord:
         ``1`` counter-clockwise, ``-1`` clockwise. ``0`` where the
         registration does not read it (3D, ``moment``, ``None``) or the
         determinant is zero.
+    sign : SignChoice or None
+        How ``sign_method`` chose the residual-group element, where a route
+        of :func:`sign_route` chose it; ``None`` elsewhere (no registration,
+        ``align_parameter=False``, and the ``"auto"`` rules that still use
+        their own statistics: the SPHARM third moment and the ``moment``
+        skewness).
     """
 
     direction: int = 0
+    sign: SignChoice | None = None
 
 
 def node_chunks(n_rows, n_columns):
@@ -889,6 +1053,72 @@ def node_chunks(n_rows, n_columns):
     step = max(1, _SHAPE_CHUNK_NODES // n_columns)
     for start in range(0, n_rows, step):
         yield slice(start, min(start + step, n_rows))
+
+
+class SignAmbiguityWarning(UserWarning):
+    """Warning that ``sign_method`` chose the signs of some samples uncertainly.
+
+    Registration fixes the axes of a shape only as lines, and ``sign_method``
+    chooses their signs. ``transform`` issues this warning once per call when
+    the rule left samples tied and a later rule chose, or when it decided them
+    by statistics of the shape within a few times their numerical floor. The
+    signs of those samples' coefficients can then change under a small change
+    of the sample. A filter can target this subclass of :class:`UserWarning`,
+    for example on exactly symmetric shapes made for a test.
+    """
+
+
+def warn_sign_choices(records, *, sign_method):
+    """Warn once when ``sign_method`` was unsure of samples of one call.
+
+    Counts the samples whose first anchor left the candidates tied, leaving
+    the choice to a later anchor or stage 3 (:attr:`SignChoice.fell_back`),
+    and those whose statistics of the shape stay within
+    ``_SHAPE_FLOOR_MULTIPLE`` numerical floors of changing the choice on the
+    refined grid
+    (:attr:`SignChoice.certified`). Either way the element chosen, and with
+    it the signs of the coefficients, can change under a small change of the
+    sample.
+
+    Parameters
+    ----------
+    records : iterable of SampleRecord
+        Records of the samples of one call.
+    sign_method : str
+        The rule as resolved (``"parameter"`` for ``"auto"`` where it means
+        that).
+    """
+    choices = [r.sign for r in records if r.sign is not None]
+    n_fell = sum(c.fell_back for c in choices)
+    n_unsure = sum(not c.certified for c in choices)
+    if not (n_fell or n_unsure):
+        return
+    parts = []
+    if n_fell:
+        later = (
+            "the tie-break that sign_method describes chose them"
+            if sign_method == "codomain"
+            else "sign_method='codomain' chose them, or where that tied too the "
+            "tie-break that sign_method describes"
+        )
+        parts.append(
+            f"{n_fell} of {len(choices)} samples were not decided by "
+            f"sign_method={sign_method!r}, which tied; {later}"
+        )
+    if n_unsure:
+        parts.append(
+            f"{n_unsure} of {len(choices)} samples were chosen by statistics "
+            "of the shape within "
+            f"{_SHAPE_FLOOR_MULTIPLE:g} times their numerical floor of "
+            "changing the choice, even on the refined grid"
+        )
+    warnings.warn(
+        "; ".join(parts) + ". The element of the residual group chosen for "
+        "these samples, and with it the signs of their coefficients, can "
+        "change under a small change of the sample.",
+        SignAmbiguityWarning,
+        stacklevel=user_stacklevel(),
+    )
 
 
 def running_direction(m1):
@@ -1259,7 +1489,7 @@ def moment_register(
             )
         rotated = rotated / size
 
-    return rotated.ravel(), SampleRecord()
+    return rotated.ravel(), SampleRecord(sign=choice)
 
 
 ###########################################################
@@ -1408,6 +1638,12 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         results = Parallel(n_jobs=self.n_jobs, verbose=self.verbose)(
             delayed(call_for_sample)(i, self._register_single, row)
             for i, row in enumerate(X)
+        )
+        warn_sign_choices(
+            [record for _, record in results],
+            # Only a route records a choice. The SPHARM route never runs
+            # under "auto" (its third moment), and the rule's name is passed.
+            sign_method=self.sign_method,
         )
         return np.stack([coef for coef, _ in results])
 

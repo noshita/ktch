@@ -52,6 +52,7 @@ from ._registration import (
     validate_flip,
     validate_registration,
     validate_sign_axes,
+    warn_sign_choices,
 )
 
 # Tolerance for detecting pole singularity in xyz2spherical.
@@ -155,9 +156,13 @@ class SphericalHarmonicAnalysis(
         block, or ``n_dim=2``, raises ``ValueError``. With
         ``align_parameter=False`` nothing is chosen, and values other than
         ``"auto"`` raise ``ValueError``.
-
         ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts.
+        counts and takes the change of its statistics from the grid of 8
+        times as their numerical floor. A surface whose statistics are within
+        3 floors of changing the choice is decided again on a grid twice as
+        fine. ``transform`` warns once per call, with counts, for the samples
+        the rule left tied to a later rule, and for those still
+        within 3 floors (not for ``"auto"``).
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -485,6 +490,13 @@ class SphericalHarmonicAnalysis(
             delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
             for i in range(len(X_))
         )
+        # Only a route records a choice. The SPHARM route never runs under
+        # "auto" (its third moment), and the rule's name is passed as given.
+        warn_sign_choices(
+            [record for _, record in results],
+            sign_method=self.sign_method,
+        )
+
         return np.stack([coef for coef, _ in results])
 
     def get_feature_names_out(
@@ -675,9 +687,13 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         block, or ``n_dim=2``, raises ``ValueError``. With
         ``align_parameter=False`` nothing is chosen, and values other than
         ``"auto"`` raise ``ValueError``.
-
         ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts.
+        counts and takes the change of its statistics from the grid of 8
+        times as their numerical floor. A surface whose statistics are within
+        3 floors of changing the choice is decided again on a grid twice as
+        fine. ``transform`` warns once per call, with counts, for the samples
+        the rule left tied to a later rule, and for those still
+        within 3 floors (not for ``"auto"``).
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -974,7 +990,7 @@ def _first_order_register_coef(
 
     out = (rot @ rotated.T) / s
     out[:, 0] = 0.0  # drop the constant (l=0) mode
-    return out.ravel(), SampleRecord()
+    return out.ravel(), SampleRecord(sign=choice)
 
 
 def _degree1_block(mat):

@@ -53,6 +53,7 @@ from ._registration import (
     validate_sign_method,
     validate_values,
     warn_mixed_directions,
+    warn_sign_choices,
 )
 
 # Tolerance for detecting degenerate (near-zero) geometric quantities
@@ -169,9 +170,13 @@ class EllipticFourierAnalysis(
         principal axes and, in 3D, decides the two axes of largest
         ``|gamma|``. With ``align_parameter=False`` nothing is chosen, and
         values other than ``"auto"`` raise ``ValueError``.
-
-        ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts.
+        ``"shape"`` integrates on a grid of 16 times the smallest node count
+        and takes the change of its statistics from the grid of 8 times as
+        their numerical floor. A curve whose statistics are within 3 floors
+        of changing the choice is decided again on a grid twice as fine.
+        ``transform`` warns once per call, with counts, for the samples the
+        rule left tied to a later rule, and for those still
+        within 3 floors (not for ``"auto"`` with ``"moment"``).
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -627,6 +632,14 @@ class EllipticFourierAnalysis(
                     "first-harmonic ellipse is very thin."
                 ),
             )
+        warn_sign_choices(
+            records,
+            sign_method=(
+                "parameter"
+                if method == "first_order" and self.sign_method == "auto"
+                else self.sign_method
+            ),
+        )
 
         return X_transformed
 
@@ -882,7 +895,7 @@ class EllipticFourierAnalysis(
                 f"registration applies to 2D/3D shape data only; got n_dim={n_dim}."
             )
 
-        record = SampleRecord(direction=direction)
+        record = SampleRecord(direction=direction, sign=choice)
         if return_extras:
             return np.hstack(rows + extras), record
         return np.hstack(rows), record

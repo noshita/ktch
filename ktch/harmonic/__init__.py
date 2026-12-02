@@ -24,6 +24,7 @@ from ._elliptic_fourier_analysis import (
     orient_counterclockwise,
     rotation_matrix_2d,
 )
+from ._registration import SignAmbiguityWarning
 from ._spherical_harmonic_analysis import (
     SphericalHarmonicAnalysis,
     SphericalHarmonicRegistration,
@@ -40,6 +41,7 @@ __all__ = [
     "EllipticFourierAnalysis",
     "orient_counterclockwise",
     "rotation_matrix_2d",
+    "SignAmbiguityWarning",
     "SphericalHarmonicAnalysis",
     "SphericalHarmonicRegistration",
     "rotate_spharm_coeffs",

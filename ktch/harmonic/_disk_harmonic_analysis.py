@@ -52,6 +52,7 @@ from ._registration import (
     validate_registration,
     validate_sign_axes,
     warn_mixed_directions,
+    warn_sign_choices,
 )
 
 
@@ -135,9 +136,13 @@ class DiskHarmonicAnalysis(
         2D disk is decided too, and keeps its orientation. With
         ``align_parameter=False`` nothing is chosen, and values other than
         ``"auto"`` raise ``ValueError``.
-
         ``"shape"`` integrates on a grid of 16 times the smallest node
-        counts.
+        counts and takes the change of its statistics from the grid of 8
+        times as their numerical floor. A surface whose statistics are within
+        3 floors of changing the choice is decided again on a grid twice as
+        fine. ``transform`` warns once per call, with counts, for the samples
+        the rule left tied to a later rule, and for those still
+        within 3 floors (not for ``"auto"`` with ``"moment"``).
     sign_axes : sequence of int or None, default=None
         The axes whose skewness ``sign_method="shape"`` makes positive, in the
         order it tries them, for when there is a biological reason to decide
@@ -454,7 +459,7 @@ class DiskHarmonicAnalysis(
                 for mm in range(1, n + 1):
                     out[:, _idx(n, -mm)] *= -1
 
-        return out.ravel(), SampleRecord(direction=direction)
+        return out.ravel(), SampleRecord(direction=direction, sign=choice)
 
     def _first_order_scale(self, a, b):
         """The first_order size divisor from the semi-axes ``a >= b``."""
@@ -609,6 +614,14 @@ class DiskHarmonicAnalysis(
                     "the clockwise disk parameterizations (theta -> -theta)."
                 ),
             )
+        warn_sign_choices(
+            records,
+            sign_method=(
+                "parameter"
+                if method == "first_order" and self.sign_method == "auto"
+                else self.sign_method
+            ),
+        )
 
         return X_transformed
 
