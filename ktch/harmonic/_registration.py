@@ -21,6 +21,7 @@ starting point of a contour, or the orientation of the parameter sphere).
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 
@@ -44,6 +45,28 @@ _SKEW_TOL = 1e-9
 # its second axis, and with it a frame built from that axis (the polar factor
 # of align_parameter=False, the EFA-3D frame), is then not determined.
 _DEGREE1_RATIO_TOL = 1e-12
+
+# Rules that choose an element of the residual group after degree 1
+# (sign_method).
+_SIGN_METHODS = ("auto", "parameter", "codomain")
+
+# Score difference within which two candidates of the residual group tie
+# under a rule; the next anchor of the route then decides between them.
+_TIE_TOL = 1e-10
+
+# SPHARM-PDM's flip indices as signs on the axes (x, y, z), x the longest
+# (doc/explanation/harmonic.md). The odd patterns 4-7 reverse the parameter
+# sphere and are not in the residual group when reflect=False.
+SPHARM_PDM_FLIP_SIGNS = {
+    0: (1, 1, 1),
+    1: (1, -1, -1),
+    2: (-1, 1, -1),
+    3: (-1, -1, 1),
+    4: (1, -1, 1),
+    5: (1, 1, -1),
+    6: (-1, -1, -1),
+    7: (-1, 1, 1),
+}
 
 # Registration methods reserved (contract only) but not implemented yet.
 _RESERVED_REGISTRATIONS = {"landmark", "rotational_match"}
@@ -139,6 +162,10 @@ def validate_registration(
     return_transform,
     allow_first_order,
     reflect=False,
+    sign_method="auto",
+    align_parameter=True,
+    flip=None,
+    allow_flip_index=False,
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
 
@@ -163,6 +190,15 @@ def validate_registration(
     reflect : bool, default=False
         Whether reflection removal is requested. Not implemented for any
         method; ``True`` raises.
+    sign_method : str, default="auto"
+        Rule choosing the element of the residual group; see
+        :func:`validate_sign_method`.
+    align_parameter : bool, default=True
+        Whether ``first_order`` aligns the parameter domain.
+    flip : None, sequence of int or int, default=None
+        Explicit element of the residual group; see :func:`validate_flip`.
+    allow_flip_index : bool, default=False
+        Whether ``flip`` may be a SPHARM-PDM flip index.
 
     Raises
     ------
@@ -182,12 +218,28 @@ def validate_registration(
         raise NotImplementedError(
             f"registration='{method}' is reserved and not implemented yet."
         )
+    # Each argument's own values are checked whatever the method: a mistake
+    # shows before registration is switched on.
+    validate_values(
+        sign_method=sign_method,
+        flip=flip,
+        n_dim=n_dim,
+        allow_flip_index=allow_flip_index,
+    )
     if method is None:
         if return_transform:
             raise ValueError("return_transform requires registration != None.")
         return
     if reflect:
         raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
+    validate_sign_method(sign_method, method, align_parameter=align_parameter)
+    validate_flip(
+        flip,
+        method,
+        n_dim=n_dim,
+        allow_index=allow_flip_index,
+        align_parameter=align_parameter,
+    )
     if method == "first_order" and not allow_first_order:
         raise NotImplementedError(
             "registration='first_order' is not yet implemented for this "
@@ -210,6 +262,249 @@ def validate_registration(
         raise NotImplementedError(
             "return_transform is not yet implemented for this estimator."
         )
+
+
+def validate_sign_method(sign_method, method, *, align_parameter=True):
+    """Validate ``sign_method`` against the resolved registration ``method``.
+
+    Its value on its own is checked by :func:`validate_values`.
+
+    Raises
+    ------
+    ValueError
+        For a value other than ``"auto"`` with ``first_order`` and
+        ``align_parameter=False``, which keeps the input's parameterization
+        and so leaves nothing to choose.
+    """
+    if method == "first_order" and not align_parameter and sign_method != "auto":
+        raise ValueError(
+            "align_parameter=False keeps the input's parameterization and "
+            f"leaves nothing to choose. sign_method={sign_method!r} applies "
+            "to align_parameter=True only; pass sign_method='auto'."
+        )
+
+
+def validate_values(*, sign_method, flip=None, n_dim=None, allow_flip_index=False):
+    """Check each registration argument's own values, whatever the method.
+
+    The checks that depend on the method or on other arguments stay in
+    :func:`validate_registration`; arguments that ``registration=None``
+    ignores are still checked here. A mistake then shows before
+    registration is switched on.
+    """
+    if sign_method not in _SIGN_METHODS:
+        raise ValueError(
+            f"sign_method must be one of {_SIGN_METHODS}, got {sign_method!r}"
+        )
+    if flip is not None:
+        if isinstance(flip, (int, np.integer)) and not isinstance(flip, bool):
+            if not allow_flip_index:
+                raise ValueError(
+                    f"flip={flip!r}: a flip index is SPHARM-PDM's and applies to "
+                    "SPHARM first_order only; pass the signs on the codomain axes."
+                )
+            if int(flip) not in SPHARM_PDM_FLIP_SIGNS:
+                raise ValueError(f"flip index must be in 0-7, got {flip!r}")
+        else:
+            try:
+                signs = np.asarray(flip)
+                bad = (
+                    isinstance(flip, (str, bytes))
+                    or signs.dtype == bool
+                    or signs.shape != (n_dim,)
+                    or not np.all(np.isin(signs.astype(float), (-1.0, 1.0)))
+                )
+            except (TypeError, ValueError):
+                bad = True
+            if bad:
+                raise ValueError(
+                    f"flip must be {n_dim} signs (-1 or 1) on the codomain axes, "
+                    f"got {flip!r}"
+                )
+
+
+def validate_flip(flip, method, *, n_dim, allow_index=False, align_parameter=True):
+    """Validate ``flip`` and return it as codomain signs.
+
+    ``flip`` names one element of the residual group by the signs it puts on
+    the codomain axes; the registration applies it to the element its rule
+    chose. A SPHARM-PDM flip index (``allow_index``, ``first_order`` only)
+    stands for the signs in ``SPHARM_PDM_FLIP_SIGNS``.
+
+    Parameters
+    ----------
+    flip : None, sequence of {-1, 1} of length ``n_dim``, or int
+        The explicit element, or ``None``.
+    method : str or None
+        The resolved registration method.
+    n_dim : int
+        Codomain dimension.
+    allow_index : bool, default=False
+        Whether an int (a SPHARM-PDM flip index) is accepted.
+    align_parameter : bool, default=True
+        Whether ``first_order`` aligns the parameter domain.
+
+    Returns
+    -------
+    ndarray of shape (n_dim,) or None
+        The signs, or ``None`` when ``flip`` is ``None`` or ``method`` is
+        ``None`` (nothing is registered).
+
+    Raises
+    ------
+    ValueError
+        For ``flip`` with ``first_order`` and ``align_parameter=False``
+        (nothing is chosen), an index where none is accepted or out of 0-7,
+        signs of the wrong length or not in {-1, 1}, and an odd number of
+        negations, which with ``reflect=False`` is not in the residual group.
+    """
+    if flip is None or method is None:
+        return None
+    if method == "first_order" and not align_parameter:
+        raise ValueError(
+            "align_parameter=False keeps the input's parameterization and "
+            f"leaves nothing to choose. flip={flip!r} applies to "
+            "align_parameter=True only; pass flip=None."
+        )
+    if isinstance(flip, (int, np.integer)) and not isinstance(flip, bool):
+        if not (allow_index and method == "first_order"):
+            raise ValueError(
+                f"flip={flip!r}: a flip index is SPHARM-PDM's and applies to "
+                "SPHARM first_order only; pass the signs on the codomain axes."
+            )
+        if int(flip) not in SPHARM_PDM_FLIP_SIGNS:
+            raise ValueError(f"flip index must be in 0-7, got {flip!r}")
+        signs = np.array(SPHARM_PDM_FLIP_SIGNS[int(flip)], dtype=float)
+    else:
+        signs = np.asarray(flip, dtype=float)
+        if signs.shape != (n_dim,) or not np.all(np.isin(signs, (-1.0, 1.0))):
+            raise ValueError(
+                f"flip must be {n_dim} signs (-1 or 1) on the codomain axes, "
+                f"got {flip!r}"
+            )
+    if np.prod(signs) < 0:
+        raise ValueError(
+            f"flip={flip!r} has an odd number of negations. Registration keeps "
+            "the orientation, and the residual group has no such element."
+        )
+    return signs
+
+
+def flip_parts(signs):
+    """The parameter half of the residual element with codomain ``signs`` (EFA, DHA).
+
+    The element keeps the registered first-order block ``diag(a, b)``: it
+    moves the start point (disk origin) by pi when the first axis is negated,
+    and reverses the parameter when the first two signs differ.
+
+    Returns
+    -------
+    shift : bool
+    reverse : bool
+    """
+    return bool(signs[0] < 0), bool(signs[0] != signs[1])
+
+
+def sign_route(sign_method):
+    """The anchors that ``sign_method`` tries, in order.
+
+    ``"parameter"`` falls back to ``"codomain"``; what neither decides goes to
+    stage 3, the first remaining candidate (see :func:`choose_candidate`).
+    """
+    if sign_method == "parameter":
+        return ("parameter", "codomain")
+    return ("codomain",)
+
+
+@dataclass(frozen=True)
+class SignChoice:
+    """The residual-group element a route chose.
+
+    Attributes
+    ----------
+    index : int
+        Position of the chosen candidate.
+    stage : str
+        What left one candidate: ``"parameter"`` or ``"codomain"`` (the
+        anchor of that name), or ``"tie"`` (stage 3: the candidates still
+        tied after the route, of which the first is kept).
+    """
+
+    index: int
+    stage: str
+
+
+def choose_candidate(scores, route):
+    """The residual-group candidate a route chooses.
+
+    Each anchor of ``route`` keeps the candidates whose score is within
+    ``_TIE_TOL`` of the best among those still left. An anchor thus only
+    decides what the previous ones left open. Candidates still tied after the
+    route go to stage 3, which takes the first of them: candidates are listed
+    with stage 3's choice first.
+
+    Parameters
+    ----------
+    scores : dict of str to array-like of shape (n_candidates,)
+        For each anchor, a score per candidate (higher is better).
+    route : sequence of str
+        Anchors in order (:func:`sign_route`).
+
+    Returns
+    -------
+    SignChoice
+    """
+    remaining = np.arange(len(scores[route[0]]))
+    for anchor in route:
+        values = np.asarray(scores[anchor], dtype=float)[remaining]
+        kept = values >= values.max() - _TIE_TOL
+        if kept.sum() == 1:
+            return SignChoice(int(remaining[kept][0]), anchor)
+        remaining = remaining[kept]
+    return SignChoice(int(remaining[0]), "tie")
+
+
+def dominant_signs(axes):
+    """Sign of the largest-magnitude component of each column of ``axes``.
+
+    Stage 3 of the SPHARM ``first_order`` and the ``moment`` routes lists
+    its candidates from the axes times these signs: each registered axis,
+    seen in the input's frame, has its largest-magnitude component
+    positive. Components within ``_TIE_TOL`` of the largest magnitude count
+    as tied, and the first of them decides in place of rounding.
+
+    Parameters
+    ----------
+    axes : ndarray of shape (n_dim, k)
+        Axes as columns.
+
+    Returns
+    -------
+    ndarray of shape (k,)
+        ``+1`` or ``-1`` per column (``+1`` for a zero column).
+    """
+    axes = np.asarray(axes, dtype=float)
+    magnitudes = np.abs(axes)
+    near_largest = magnitudes >= magnitudes.max(axis=0) - _TIE_TOL
+    lead = axes[np.argmax(near_largest, axis=0), np.arange(axes.shape[1])]
+    return np.where(lead < 0, -1.0, 1.0)
+
+
+def shift_score(angle):
+    """The ``"parameter"`` score: ``-|angle|``, the angle wrapped to ``(-pi, pi]``."""
+    return -abs(math.remainder(float(angle), 2.0 * math.pi))
+
+
+def proper_sign_patterns(n_dim):
+    """Sign diagonals with determinant +1, the identity first."""
+    if n_dim == 2:
+        return [np.array([1.0, 1.0]), np.array([-1.0, -1.0])]
+    return [
+        np.array([1.0, 1.0, 1.0]),
+        np.array([1.0, -1.0, -1.0]),
+        np.array([-1.0, 1.0, -1.0]),
+        np.array([-1.0, -1.0, 1.0]),
+    ]
 
 
 @dataclass(frozen=True)
@@ -250,7 +545,7 @@ def running_direction(m1):
     return int(np.sign(np.linalg.det(np.asarray(m1, dtype=float))))
 
 
-def first_order_polar_frame(m1, *, size_tol):
+def first_order_polar_frame(m1, *, size_tol, user=None, remedy=None):
     """Codomain rotation of ``align_parameter=False`` from the first-order block.
 
     ``align_parameter=False`` keeps the parameterization of the input and
@@ -282,6 +577,10 @@ def first_order_polar_frame(m1, *, size_tol):
     size_tol : float
         Size at or below which the semi-major axis (largest singular value)
         is read as zero (:func:`negligible_size`).
+    user, remedy : str, optional
+        For the messages of the errors: what takes this frame, and what to
+        do instead. ``None`` names ``align_parameter=False`` and its
+        alternatives.
 
     Returns
     -------
@@ -304,27 +603,30 @@ def first_order_polar_frame(m1, *, size_tol):
     sphere = m1.shape[1] == 3
     ellipse = "ellipsoid" if sphere else "ellipse"
     u, sigma, vt = np.linalg.svd(m1, full_matrices=False)
+    if user is None:
+        user = "align_parameter=False"
     if not sigma[0] > size_tol:
         raise ValueError(
-            f"Degenerate first-order {ellipse} (near-zero semi-major axis); "
-            "cannot register. Use registration='moment' or None."
+            f"Degenerate first-order {ellipse} (near-zero semi-major axis): "
+            f"{user} takes its frame from it. "
+            + (remedy or "Use registration='moment' or None.")
         )
     if sigma[-1] <= _DEGREE1_RATIO_TOL * sigma[0]:
         raise ValueError(
             f"Degenerate first-order {ellipse} (semi-axis ratio "
             f"{sigma[-1] / sigma[0]:.2e} <= {_DEGREE1_RATIO_TOL:.0e}): "
-            "align_parameter=False takes its frame from the first-order "
-            f"{ellipse}, which is {'flat' if sphere else 'a segment'} here. "
-            "Use align_parameter=True or registration='moment'."
+            f"{user} takes its frame from the first-order {ellipse}, which is "
+            f"{'flat' if sphere else 'a segment'} here. "
+            + (remedy or "Use align_parameter=True or registration='moment'.")
         )
     q = u @ vt
     if sphere:
         if np.linalg.det(q) < 0:
             raise ValueError(
-                "align_parameter=False: the degree-1 columns form a left-handed "
-                "frame, and a proper codomain rotation cannot map them to the "
-                "codomain axes without also flipping the parameter sphere. Use "
-                "align_parameter=True, or mirror the input first."
+                f"{user}: the degree-1 columns form a left-handed frame, and a "
+                "proper codomain rotation cannot map them to the codomain axes "
+                "without also flipping the parameter sphere. "
+                + (remedy or "Use align_parameter=True, or mirror the input first.")
             )
         return q.T, sigma
     if m1.shape[0] == 2:
@@ -367,6 +669,9 @@ def warn_mixed_directions(records, *, remedy):
 
 def moment_frame(
     vectors: npt.NDArray[np.float64],
+    sign_method: str = "auto",
+    *,
+    reference=None,
 ) -> tuple[npt.NDArray[np.float64], float, npt.NDArray[np.float64]]:
     """Principal-axis frame from the second moment of coefficient vectors.
 
@@ -379,14 +684,25 @@ def moment_frame(
     ----------
     vectors : ndarray of shape (n_modes, n_dim)
         Coefficient vectors of all non-constant modes (one row per mode).
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How the signs of the axes are chosen. ``"auto"``: the skewness of the
+        mode projections (positive skew), falling back to the
+        largest-magnitude component for (near-)symmetric axes.
+        ``"parameter"``: the proper sign pattern whose rotation ``Q.T`` is
+        nearest ``reference`` (largest trace of ``Q.T reference.T``), then
+        ``"codomain"``. ``"codomain"``: the proper sign pattern whose rotation
+        ``Q.T`` is nearest the identity (largest trace). At an exact tie
+        (stage 3), each axis with its largest-magnitude component positive
+        (:func:`dominant_signs`), the last giving way to a proper rotation.
+    reference : ndarray of shape (n_dim, n_dim), optional
+        The rotation ``sign_method="parameter"`` keeps nearest: the codomain
+        rotation of ``align_parameter=False``. Required for that rule.
 
     Returns
     -------
     Q : ndarray of shape (n_dim, n_dim)
         Rotation whose columns are the principal axes ordered by descending
-        eigenvalue. The per-axis sign is fixed by the skewness of the mode
-        projections (rotation-invariant; positive skew), falling back to the
-        largest-magnitude component for (near-)symmetric axes. Express
+        eigenvalue, with the signs chosen by ``sign_method``. Express
         coordinates in the principal frame with ``Q.T @ v``.
     size : float
         ``sqrt(trace(M))``, the RMS (centroid) size.
@@ -403,24 +719,39 @@ def moment_frame(
     w = w[order]
     Q = V[:, order]
 
-    # Sign convention: positive skewness of the projections along each axis
-    # (rotation-invariant). For symmetric axes (near-zero skew) fall back to a
-    # deterministic largest-magnitude rule.
-    proj = vectors @ Q  # (n_modes, n_dim)
-    skew = np.sum(proj**3, axis=0)
-    for j in range(n_dim):
-        if abs(skew[j]) > _SKEW_TOL:
-            if skew[j] < 0:
-                Q[:, j] = -Q[:, j]
-        else:
-            col = Q[:, j]
-            k = int(np.argmax(np.abs(col)))
-            if col[k] < 0:
-                Q[:, j] = -col
+    if sign_method == "auto":
+        # Sign convention: positive skewness of the projections along each
+        # axis (rotation-invariant). For symmetric axes (near-zero skew) fall
+        # back to a deterministic largest-magnitude rule.
+        proj = vectors @ Q  # (n_modes, n_dim)
+        skew = np.sum(proj**3, axis=0)
+        for j in range(n_dim):
+            if abs(skew[j]) > _SKEW_TOL:
+                if skew[j] < 0:
+                    Q[:, j] = -Q[:, j]
+            else:
+                col = Q[:, j]
+                k = int(np.argmax(np.abs(col)))
+                if col[k] < 0:
+                    Q[:, j] = -col
+    else:
+        # Stage 3 first, as the candidates are listed from it: each axis with
+        # its largest-magnitude component positive.
+        Q = Q * dominant_signs(Q)
 
     # A proper rotation: flip the least-significant axis when needed.
     if n_dim > 0 and np.linalg.det(Q) < 0:
         Q[:, -1] = -Q[:, -1]
+
+    if sign_method != "auto" and n_dim in (2, 3):
+        patterns = proper_sign_patterns(n_dim)
+        diag = np.diag(Q)
+        scores = {"codomain": [float(g @ diag) for g in patterns]}
+        if sign_method == "parameter":
+            # trace of (Q g)^T reference^T, a sign per entry of diag(reference Q)
+            nearest = np.diag(reference @ Q)
+            scores["parameter"] = [float(g @ nearest) for g in patterns]
+        Q = Q * patterns[choose_candidate(scores, sign_route(sign_method)).index]
 
     size = float(np.sqrt(np.sum(np.clip(w, 0.0, None))))
     return Q, size, w
@@ -431,6 +762,9 @@ def moment_register(
     n_dim: int,
     *,
     scale: bool = True,
+    sign_method: str = "auto",
+    first_order_block=None,
+    flip=None,
 ) -> tuple[npt.NDArray[np.float64], SampleRecord]:
     """Apply moment-based codomain registration to a flat coefficient vector.
 
@@ -448,6 +782,17 @@ def moment_register(
     scale : bool, default=True
         Divide by ``centroid_size`` (shape space) when ``True``; keep size
         (form space) when ``False``.
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How the signs of the principal axes are chosen. ``"parameter"`` keeps
+        the registration nearest the frame of ``align_parameter=False``, the
+        codomain rotation that :func:`first_order_polar_frame` takes from
+        ``first_order_block``. See :func:`moment_frame`.
+    first_order_block : ndarray of shape (n_dim, 2) or (3, 3), optional
+        The input's first-order block, as :func:`first_order_polar_frame`
+        reads it. Required for ``sign_method="parameter"``.
+    flip : ndarray of shape (n_dim,) or None, default=None
+        Signs applied to the principal axes after ``sign_method``
+        (validated by :func:`validate_flip`).
 
     Returns
     -------
@@ -459,14 +804,33 @@ def moment_register(
     Raises
     ------
     ValueError
-        If ``scale`` is requested but the shape size is near zero.
+        If ``scale`` is requested but the shape size is near zero, or if
+        ``sign_method="parameter"`` and the first-order block determines no
+        frame (:func:`first_order_polar_frame`).
     """
     coef_flat = np.asarray(coef_flat, dtype=float)
     n_modes = coef_flat.shape[0] // n_dim
     mat = coef_flat.reshape(n_dim, n_modes).copy()
 
+    reference = None
+    if sign_method == "parameter":
+        if first_order_block is None:
+            raise ValueError(
+                "sign_method='parameter' with registration='moment' takes its "
+                "frame from the first-order block, which needs the first-order "
+                "modes (n_harmonics >= 1). Use sign_method='codomain'."
+            )
+        reference, _ = first_order_polar_frame(
+            first_order_block,
+            size_tol=_SIZE_TOL,
+            user="sign_method='parameter' with registration='moment'",
+            remedy="Use sign_method='codomain'.",
+        )
+
     vectors = mat[:, 1:].T  # exclude the constant (translation) mode
-    Q, size, _ = moment_frame(vectors)
+    Q, size, _ = moment_frame(vectors, sign_method=sign_method, reference=reference)
+    if flip is not None:
+        Q = Q * np.asarray(flip, dtype=float)
 
     mat[:, 0] = 0.0  # remove translation
     rotated = Q.T @ mat
@@ -521,6 +885,12 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         Whether ``first_order`` aligns the parameter domain as well as the
         codomain. ``False`` aligns the codomain only and keeps the
         parameterization as given.
+    sign_method : str, default="auto"
+        How the element of the residual group is chosen; concrete
+        registrations state the values they accept.
+    flip : None, sequence of int or int, default=None
+        An element of the residual group applied after ``sign_method``;
+        concrete registrations state the values they accept.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -545,12 +915,17 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         return_transform=False,
         n_jobs=None,
         verbose=0,
+        *,
+        sign_method="auto",
+        flip=None,
     ):
         self.n_dim = n_dim
         self.method = method
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.sign_method = sign_method
+        self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
         self.n_jobs = n_jobs

@@ -37,10 +37,15 @@ from ._registration import (
     SampleRecord,
     _BaseHarmonicRegistration,
     call_for_sample,
+    choose_candidate,
+    dominant_signs,
     first_order_polar_frame,
     infer_l_max,
     moment_register,
     negligible_size,
+    proper_sign_patterns,
+    sign_route,
+    validate_flip,
     validate_registration,
 )
 
@@ -111,6 +116,43 @@ class SphericalHarmonicAnalysis(
         as the codomain. ``False`` rotates the codomain only and keeps the
         parameterization as given; see
         :class:`SphericalHarmonicRegistration` for when that is appropriate.
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How ``"first_order"`` (and ``"moment"``) chooses among the
+        registrations that the degree-1 ellipsoid cannot tell apart (the
+        residual group: the four proper sign patterns of its axes, applied to
+        the codomain and the parameter sphere together). ``"parameter"``:
+        the candidate that turns the parameter sphere least (nearest the
+        input's parameterization), then ``"codomain"``. ``"codomain"``: the
+        candidate whose codomain rotation is nearest the identity (nearest the
+        input's pose). ``"auto"``: the third moment of the surface along each
+        axis for ``"first_order"`` (see Notes of
+        :class:`SphericalHarmonicRegistration`); the skewness of the
+        coefficient projections for ``"moment"``. A left-handed degree-1
+        block (negative determinant), whose parameter sphere ``"first_order"``
+        reflects, has no candidate near the identity: ``"parameter"`` then
+        takes the one nearest the reflection of the parameter sphere through
+        its equator (z -> -z), the same for every such specimen. Candidates
+        still tied after the rule take the registered axes as seen in the
+        input's frame: each axis, longest first (for ``"moment"``, in
+        descending variance), with its largest-magnitude component positive,
+        as far as a proper rotation allows. With ``"moment"``,
+        ``"parameter"`` takes the signs whose codomain rotation is nearest the
+        one ``align_parameter=False`` applies (the rotation nearest the
+        degree-1 block). The output is then as near as ``"moment"`` allows
+        to the frame the input's parameterization carries. A left-handed
+        degree-1 block, or ``n_dim=2``, raises ``ValueError``. With
+        ``align_parameter=False`` nothing is chosen, and values other than
+        ``"auto"`` raise ``ValueError``.
+    flip : sequence of int, int or None, default=None
+        An element of the residual group applied to the registration that
+        ``sign_method`` chose: the signs on the axes (x, y, z) of the degree-1
+        ellipsoid, applied to the codomain and the parameter sphere together
+        (``domain="coupled"`` of :func:`rotate_spharm_coeffs`), or for
+        ``"first_order"`` a SPHARM-PDM flip index 0-3, which stands for the
+        same signs (see the conventions in the explanation guide). For
+        ``"moment"`` the signs apply to the codomain only. An odd number of
+        -1 (indices 4-7) has no element when ``reflect=False`` and raises
+        ``ValueError``, as does any value with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -180,6 +222,9 @@ class SphericalHarmonicAnalysis(
         return_transform=False,
         n_jobs=None,
         verbose=0,
+        *,
+        sign_method="auto",
+        flip=None,
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
@@ -187,6 +232,8 @@ class SphericalHarmonicAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.sign_method = sign_method
+        self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
         self.n_jobs = n_jobs
@@ -214,7 +261,17 @@ class SphericalHarmonicAnalysis(
             return_transform=self.return_transform,
             allow_first_order=True,
             reflect=self.reflect,
+            sign_method=self.sign_method,
+            align_parameter=self.align_parameter,
+            flip=self.flip,
+            allow_flip_index=True,
         )
+        if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
+            raise ValueError(
+                "sign_method='parameter' with registration='moment' keeps the "
+                "frame of align_parameter=False, which SPHARM has for n_dim=3 "
+                "only. Use sign_method='codomain'."
+            )
         if method == "first_order" and self.n_dim != 3:
             raise ValueError(
                 "registration='first_order' for SPHARM requires n_dim=3 (the "
@@ -234,6 +291,8 @@ class SphericalHarmonicAnalysis(
             scale=self.scale,
             scale_method=self.scale_method,
             align_parameter=self.align_parameter,
+            sign_method=self.sign_method,
+            flip=self.flip,
         )
 
     def _first_order_register(self, coef_flat):
@@ -247,6 +306,14 @@ class SphericalHarmonicAnalysis(
             scale=self.scale,
             scale_method=self.scale_method,
             align_parameter=self.align_parameter,
+            sign_method=self.sign_method,
+            flip=validate_flip(
+                self.flip,
+                "first_order",
+                n_dim=self.n_dim,
+                allow_index=True,
+                align_parameter=self.align_parameter,
+            ),
         )
 
     def fit(self, X, y=None):
@@ -539,6 +606,43 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         ``"coupled"`` when it was not. For coefficients read from a file, the
         file's rounding shows in ``d_s``: pass a tolerance above it, or read
         ``d_s``. Ignored by ``"moment"``.
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How ``"first_order"`` (and ``"moment"``) chooses among the
+        registrations that the degree-1 ellipsoid cannot tell apart (the
+        residual group: the four proper sign patterns of its axes, applied to
+        the codomain and the parameter sphere together). ``"parameter"``:
+        the candidate that turns the parameter sphere least (nearest the
+        input's parameterization), then ``"codomain"``. ``"codomain"``: the
+        candidate whose codomain rotation is nearest the identity (nearest the
+        input's pose). ``"auto"``: the third moment of the surface along each
+        axis for ``"first_order"`` (see Notes of
+        :class:`SphericalHarmonicRegistration`); the skewness of the
+        coefficient projections for ``"moment"``. A left-handed degree-1
+        block (negative determinant), whose parameter sphere ``"first_order"``
+        reflects, has no candidate near the identity: ``"parameter"`` then
+        takes the one nearest the reflection of the parameter sphere through
+        its equator (z -> -z), the same for every such specimen. Candidates
+        still tied after the rule take the registered axes as seen in the
+        input's frame: each axis, longest first (for ``"moment"``, in
+        descending variance), with its largest-magnitude component positive,
+        as far as a proper rotation allows. With ``"moment"``,
+        ``"parameter"`` takes the signs whose codomain rotation is nearest the
+        one ``align_parameter=False`` applies (the rotation nearest the
+        degree-1 block). The output is then as near as ``"moment"`` allows
+        to the frame the input's parameterization carries. A left-handed
+        degree-1 block, or ``n_dim=2``, raises ``ValueError``. With
+        ``align_parameter=False`` nothing is chosen, and values other than
+        ``"auto"`` raise ``ValueError``.
+    flip : sequence of int, int or None, default=None
+        An element of the residual group applied to the registration that
+        ``sign_method`` chose: the signs on the axes (x, y, z) of the degree-1
+        ellipsoid, applied to the codomain and the parameter sphere together
+        (``domain="coupled"`` of :func:`rotate_spharm_coeffs`), or for
+        ``"first_order"`` a SPHARM-PDM flip index 0-3, which stands for the
+        same signs (see the conventions in the explanation guide). For
+        ``"moment"`` the signs apply to the codomain only. An odd number of
+        -1 (indices 4-7) has no element when ``reflect=False`` and raises
+        ``ValueError``, as does any value with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -618,7 +722,17 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             return_transform=self.return_transform,
             allow_first_order=True,
             reflect=self.reflect,
+            sign_method=self.sign_method,
+            align_parameter=self.align_parameter,
+            flip=self.flip,
+            allow_flip_index=True,
         )
+        if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
+            raise ValueError(
+                "sign_method='parameter' with registration='moment' keeps the "
+                "frame of align_parameter=False, which SPHARM has for n_dim=3 "
+                "only. Use sign_method='codomain'."
+            )
         if method == "first_order" and self.n_dim != 3:
             raise ValueError(
                 "registration='first_order' for SPHARM requires n_dim=3 (the "
@@ -635,6 +749,8 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             scale=self.scale,
             scale_method=self.scale_method,
             align_parameter=self.align_parameter,
+            sign_method=self.sign_method,
+            flip=self.flip,
         )
 
 
@@ -646,9 +762,18 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
 
 
 def _first_order_register_coef(
-    coef_flat, n_dim, *, scale, scale_method, align_parameter=True
+    coef_flat,
+    n_dim,
+    *,
+    scale,
+    scale_method,
+    align_parameter=True,
+    sign_method="auto",
+    flip=None,
 ):
     """first_order registration of one flat real SPHARM coefficient vector.
+
+    ``flip`` is ``None`` or validated signs (:func:`validate_flip`).
 
     Returns
     -------
@@ -664,9 +789,7 @@ def _first_order_register_coef(
         raise ValueError("registration='first_order' requires n_harmonics >= 1.")
     mat = coef_flat.reshape(n_dim, n_coeffs)
 
-    # l=1 ellipsoid: columns m=-1,0,1 -> permute to (x, y, z).
-    # Real l=1 SH: S_1^{-1} ~ y, S_1^0 ~ z, S_1^1 ~ x.
-    m1_xyz = mat[:, [1, 2, 3]][:, [2, 0, 1]]  # columns x, y, z
+    m1_xyz = _degree1_block(mat)
 
     u_mat, sig, wt = np.linalg.svd(m1_xyz)  # m1_xyz = u_mat @ diag(sig) @ wt
     if sig[0] <= negligible_size(mat[:, 1:]):
@@ -675,7 +798,7 @@ def _first_order_register_coef(
             "degrees); cannot register. Use registration='moment' or None."
         )
 
-    if align_parameter:
+    if align_parameter and sign_method == "auto":
         w_mat = wt.T
 
         # Break the ellipsoid's Klein-four sign ambiguity (degree 1 fixes axes
@@ -691,10 +814,63 @@ def _first_order_register_coef(
             u_mat[:, -1] = -u_mat[:, -1]
             w_mat[:, -1] = -w_mat[:, -1]
 
+        # The explicit element: the same signs on both domains.
+        if flip is not None:
+            u_mat = u_mat * flip
+            w_mat = w_mat * flip
+
         # Parameter SO(3) alignment in the coefficient domain: rotate the
         # sphere by R = w_mat^T via Wigner-D (per axis).
         rotated = rotate_parameter_sphere(mat.T, w_mat.T)  # (n_coeffs, 3)
         rot = u_mat.T
+    elif align_parameter:
+        # Degree 1 fixes the axes only up to their signs, which the SVD
+        # returns as its implementation happens to. Stage 3 sets them: each
+        # codomain axis with its largest-magnitude component positive, the
+        # last giving way to a proper rotation, on the coupled (U, W)
+        # columns. Taken over the candidates below, that is the one whose
+        # signs of those components, longest axis first, are
+        # lexicographically largest. Stage 3 therefore keeps the first
+        # candidate left.
+        signs = dominant_signs(u_mat)
+        u_mat = u_mat * signs
+        w_mat = wt.T * signs
+        # A proper codomain rotation.
+        if np.linalg.det(u_mat) < 0:
+            u_mat[:, -1] = -u_mat[:, -1]
+            w_mat[:, -1] = -w_mat[:, -1]
+
+        # Parameter SO(3) alignment in the coefficient domain: rotate the
+        # sphere by R = w_mat^T via Wigner-D (per axis), once, to the frame
+        # chosen above.
+        rotated = rotate_parameter_sphere(mat.T, w_mat.T)  # (n_coeffs, 3)
+        rot = u_mat.T
+
+        # The residual group: the proper sign patterns g of the axes, as
+        # (U, W) -> (U g, W g), a half turn of both domains about a frame
+        # axis. Its action on the registered coefficients is a sign per axis
+        # and per (l, m) (_sphere_sign_flip_signs), which lets the element be
+        # applied after the rotation. The candidates are listed from stage 3's choice.
+        patterns = proper_sign_patterns(3)
+        # "parameter" keeps the parameter rotation W g nearest the identity.
+        # A left-handed block makes W improper. Every W g then reflects the
+        # parameter sphere and none is near the identity, and the rule keeps
+        # W g nearest one fixed reflection, through the equator (z -> -z), the
+        # same for every left-handed specimen.
+        reference = np.array([1.0, 1.0, -1.0 if np.linalg.det(w_mat) < 0 else 1.0])
+        scores = {
+            # trace of (W g)^T reference
+            "parameter": [float(g @ (np.diag(w_mat) * reference)) for g in patterns],
+            # trace of the codomain rotation (U g)^T
+            "codomain": [float(g @ np.diag(u_mat)) for g in patterns],
+        }
+        element = patterns[choose_candidate(scores, sign_route(sign_method)).index]
+        # The explicit element: the same signs on both domains.
+        if flip is not None:
+            element = element * flip
+        if np.any(element < 0):
+            rot = element[:, None] * rot
+            rotated = _sphere_sign_flip_signs(l_max, element)[:, None] * rotated
     else:
         # Codomain only: the parameterization is kept as given and each
         # parameter axis is sent, as nearly as a rotation allows, to the
@@ -726,6 +902,51 @@ def _first_order_register_coef(
     return out.ravel(), SampleRecord()
 
 
+def _degree1_block(mat):
+    """The images of the parameter axes x, y, z: the l=1 columns of ``mat``.
+
+    Real l=1 spherical harmonics: ``S_1^{-1} ~ y``, ``S_1^0 ~ z``,
+    ``S_1^1 ~ x``. The columns ``m = -1, 0, 1`` are permuted to x, y, z.
+    """
+    return mat[:, [1, 2, 3]][:, [2, 0, 1]]
+
+
+def _sphere_sign_flip_signs(l_max, signs):
+    """Signs of the real SPHARM coefficients under ``p -> diag(signs) @ p``.
+
+    A sign flip of the parameter sphere's axes maps each real harmonic onto
+    itself up to a sign. :func:`rotate_parameter_sphere` with
+    ``np.diag(signs)`` reduces to multiplying the coefficient of ``(l, m)`` by
+    the product, over the negated axes, of: for x (``phi -> pi - phi``)
+    ``(-1)**|m|``, times -1 for the sine terms ``m < 0``; for y
+    (``phi -> -phi``) -1 for ``m < 0``; for z (``theta -> pi - theta``)
+    ``(-1)**(l + |m|)``.
+
+    Parameters
+    ----------
+    l_max : int
+        Maximum degree.
+    signs : array-like of shape (3,)
+        Signs (-1 or 1) on the axes (x, y, z) of the parameter sphere.
+
+    Returns
+    -------
+    ndarray of shape ((l_max+1)**2,)
+        One sign per coefficient, in flat ``(l, m)`` ordering.
+    """
+    degree = np.concatenate([np.full(2 * l + 1, l) for l in range(l_max + 1)])
+    order = np.concatenate([np.arange(-l, l + 1) for l in range(l_max + 1)])
+    sine = np.where(order < 0, -1.0, 1.0)
+    out = np.ones(len(order))
+    if signs[0] < 0:
+        out *= (-1.0) ** np.abs(order) * sine
+    if signs[1] < 0:
+        out *= sine
+    if signs[2] < 0:
+        out *= (-1.0) ** (degree + np.abs(order))
+    return out
+
+
 def _register_spharm_coef(
     coef_flat,
     n_dim,
@@ -734,6 +955,8 @@ def _register_spharm_coef(
     scale,
     scale_method,
     align_parameter=True,
+    sign_method="auto",
+    flip=None,
 ):
     """Register one flat real SPHARM coefficient vector.
 
@@ -746,8 +969,25 @@ def _register_spharm_coef(
     """
     if method is None:
         return np.asarray(coef_flat, dtype=float), SampleRecord()
+    signs = validate_flip(
+        flip,
+        method,
+        n_dim=n_dim,
+        allow_index=True,
+        align_parameter=align_parameter,
+    )
     if method == "moment":
-        return moment_register(coef_flat, n_dim, scale=scale)
+        mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, -1)
+        return moment_register(
+            coef_flat,
+            n_dim,
+            scale=scale,
+            sign_method=sign_method,
+            first_order_block=(
+                _degree1_block(mat) if n_dim == 3 and mat.shape[1] >= 4 else None
+            ),
+            flip=signs,
+        )
     if method == "first_order":
         return _first_order_register_coef(
             coef_flat,
@@ -755,6 +995,8 @@ def _register_spharm_coef(
             scale=scale,
             scale_method=scale_method,
             align_parameter=align_parameter,
+            sign_method=sign_method,
+            flip=signs,
         )
     raise NotImplementedError(f"registration='{method}' is not implemented yet.")
 

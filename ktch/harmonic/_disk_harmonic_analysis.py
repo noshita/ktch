@@ -35,10 +35,15 @@ from ._registration import (
     _DEGREE1_RATIO_TOL,
     SampleRecord,
     call_for_sample,
+    choose_candidate,
     first_order_polar_frame,
+    flip_parts,
     moment_register,
     negligible_size,
     running_direction,
+    shift_score,
+    sign_route,
+    validate_flip,
     validate_registration,
     warn_mixed_directions,
 )
@@ -94,6 +99,38 @@ class DiskHarmonicAnalysis(
         lie in the xy plane. A first-order ellipse that is a segment
         (semi-axis ratio at most 1e-12) raises ``ValueError``. A 2D call whose
         disks run in both directions warns once.
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How ``"first_order"`` (and ``"moment"``) chooses among the
+        registrations that the first-order modes cannot tell apart (the
+        residual group: in 2D the half turn, codomain ``-I`` with the disk
+        turned by pi; in 3D the half turn about the normal, which keeps the
+        disk's orientation). ``"parameter"``: the candidate that turns the
+        disk least, then ``"codomain"``. ``"codomain"``: the candidate whose
+        codomain rotation is nearest the identity (nearest the input's pose).
+        ``"auto"``: ``"parameter"`` for ``"first_order"``; the skewness of
+        the coefficient projections for ``"moment"``. With ``"moment"``,
+        ``"parameter"`` takes the signs whose codomain rotation is nearest the
+        one ``align_parameter=False`` applies (the rotation nearest the
+        first-order modes). The output is then as near as ``"moment"``
+        allows to the frame the input's parameterization carries. A clockwise
+        2D disk is decided too, and keeps its orientation. Candidates still
+        tied keep the current choice (for ``"moment"``, each axis with its
+        largest-magnitude component positive). With ``align_parameter=False``
+        nothing is chosen, and values other than ``"auto"`` raise
+        ``ValueError``.
+    flip : sequence of int or None, default=None
+        An element of the residual group applied to the registration that
+        ``sign_method`` chose, named by the signs it puts on the codomain axes
+        (``n_dim`` values, each -1 or 1). In 2D ``(-1, -1)`` is the half turn.
+        In 3D ``(-1, -1, 1)`` is the half turn about the normal, and ``(1, -1,
+        -1)`` and ``(-1, 1, -1)`` turn the surface over (they reverse the
+        disk, ``theta -> -theta``). With ``sign_method="codomain"``, and with
+        ``"parameter"`` for ``"first_order"``, applying the same ``flip``
+        twice gives back the registration without it. With ``"parameter"`` for
+        ``"moment"``, whose anchor the codomain signs do not move, it gives
+        the result of applying it once. An odd number of -1 has no element
+        when ``reflect=False`` and raises ``ValueError``, as does any value
+        with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -176,6 +213,9 @@ class DiskHarmonicAnalysis(
         return_transform=False,
         n_jobs=None,
         verbose=0,
+        *,
+        sign_method="auto",
+        flip=None,
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
@@ -183,6 +223,8 @@ class DiskHarmonicAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.sign_method = sign_method
+        self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
         self.n_jobs = n_jobs
@@ -209,6 +251,9 @@ class DiskHarmonicAnalysis(
             return_transform=self.return_transform,
             allow_first_order=True,
             reflect=self.reflect,
+            sign_method=self.sign_method,
+            align_parameter=self.align_parameter,
+            flip=self.flip,
         )
 
     def _register(self, coef_flat):
@@ -225,7 +270,17 @@ class DiskHarmonicAnalysis(
         if method is None:
             return coef_flat, SampleRecord()
         if method == "moment":
-            return moment_register(coef_flat, self.n_dim, scale=self.scale)
+            mat = np.asarray(coef_flat, dtype=float).reshape(self.n_dim, -1)
+            return moment_register(
+                coef_flat,
+                self.n_dim,
+                scale=self.scale,
+                sign_method=self.sign_method,
+                first_order_block=(
+                    _first_order_block(mat) if self.n_harmonics >= 1 else None
+                ),
+                flip=validate_flip(self.flip, method, n_dim=self.n_dim),
+            )
         if method == "first_order":
             return self._first_order_register(coef_flat)
         # reserved methods are rejected by _validate_registration.
@@ -263,9 +318,7 @@ class DiskHarmonicAnalysis(
         def _idx(n, m):
             return n * n + n + m
 
-        cos_col = mat[:, _idx(1, 1)]  # m=+1 -> cos(theta)
-        sin_col = mat[:, _idx(1, -1)]  # m=-1 -> sin(theta)
-        m1 = np.column_stack([cos_col, sin_col])
+        m1 = _first_order_block(mat)
         record = SampleRecord(direction=running_direction(m1) if n_dim == 2 else 0)
 
         if not self.align_parameter:
@@ -278,8 +331,8 @@ class DiskHarmonicAnalysis(
             return out.ravel(), record
 
         omega_inv, theta0, a, b = _first_order_frame(
-            cos_col,
-            sin_col,
+            mat[:, _idx(1, 1)],
+            mat[:, _idx(1, -1)],
             size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1)),
         )
         if omega_inv is None:
@@ -288,6 +341,29 @@ class DiskHarmonicAnalysis(
                 "higher-order modes); cannot register. Use "
                 "registration='moment' or None."
             )
+
+        # The residual group of the first-order modes that keeps the disk's
+        # orientation: the identity and the half turn (codomain -I in 2D, the
+        # half turn about the normal in 3D, with the disk turned by pi), which
+        # takes the other end of the major axis.
+        half_turn = -np.eye(2) if n_dim == 2 else np.diag([-1.0, -1.0, 1.0])
+        scores = {
+            "parameter": [shift_score(theta0), shift_score(theta0 + np.pi)],
+            "codomain": [np.trace(omega_inv), np.trace(half_turn @ omega_inv)],
+        }
+        sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
+        if choose_candidate(scores, sign_route(sign_method)).index == 1:
+            omega_inv = half_turn @ omega_inv
+            theta0 = theta0 + np.pi
+        # The explicit element: codomain signs, the disk turned by pi, and the
+        # disk reversed (theta -> -theta).
+        reverse = False
+        flip = validate_flip(self.flip, "first_order", n_dim=n_dim)
+        if flip is not None:
+            shift, reverse = flip_parts(flip)
+            omega_inv = np.diag(flip) @ omega_inv
+            if shift:
+                theta0 = theta0 + np.pi
 
         s = self._first_order_scale(a, b)
 
@@ -300,6 +376,11 @@ class DiskHarmonicAnalysis(
                 c_norm = (omega_inv @ c_nm @ r_phase) / s
                 out[:, _idx(n, mm)] = c_norm[:, 0]
                 out[:, _idx(n, -mm)] = c_norm[:, 1]
+
+        if reverse:
+            for n in range(1, n_max + 1):
+                for mm in range(1, n + 1):
+                    out[:, _idx(n, -mm)] *= -1
 
         # Translation: drop the constant mode.
         out[:, _idx(0, 0)] = 0.0
@@ -679,6 +760,15 @@ def _axis_prefixes(n_dim: int) -> list[str]:
     if n_dim <= len(base):
         return base[:n_dim]
     return [f"c{d}" for d in range(n_dim)]
+
+
+def _first_order_block(mat):
+    """The first-order block of coefficients ``mat`` of shape (n_dim, n_coeffs).
+
+    Its columns are the ``(n=1, m=+1)`` (``cos(theta)``) and ``(n=1, m=-1)``
+    (``sin(theta)``) modes, at columns ``n**2 + n + m``.
+    """
+    return mat[:, [3, 1]]
 
 
 def _first_order_frame(cos_col, sin_col, size_tol=0.0):

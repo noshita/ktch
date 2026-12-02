@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -34,10 +35,17 @@ from ._registration import (
     REFLECT_NOT_IMPLEMENTED,
     SampleRecord,
     call_for_sample,
+    choose_candidate,
     first_order_polar_frame,
+    flip_parts,
     moment_register,
     negligible_size,
     running_direction,
+    shift_score,
+    sign_route,
+    validate_flip,
+    validate_sign_method,
+    validate_values,
     warn_mixed_directions,
 )
 
@@ -119,6 +127,42 @@ class EllipticFourierAnalysis(
           A 2D call whose outlines run in both directions warns once; orient
           them with :func:`orient_counterclockwise`. ``return_transform`` is
           not yet implemented with ``False``.
+    sign_method : {"auto", "parameter", "codomain"}, default="auto"
+        How ``"first_order"`` (and ``"moment"``) chooses among the
+        registrations that the 1st harmonic cannot tell apart (the residual
+        group: in 2D the half turn, codomain ``-I`` with the start point
+        moved by half a period; in 3D the half turn about the normal, which
+        keeps the running direction).
+
+        - ``"parameter"``: the candidate that moves the start point least,
+          then ``"codomain"``. With ``"moment"``, the signs whose codomain
+          rotation is nearest the one ``align_parameter=False`` applies (the
+          rotation nearest the 1st harmonic). The output is then as near as
+          ``"moment"`` allows to the frame the input's parameterization
+          carries. A clockwise 2D outline is decided too, and keeps its
+          running direction.
+        - ``"codomain"``: the candidate whose codomain rotation is nearest
+          the identity (nearest the input's pose).
+        - ``"auto"``: ``"parameter"`` for ``"first_order"``; the skewness
+          of the coefficient projections for ``"moment"``.
+
+        Candidates still tied at the end keep the current choice (for
+        ``"moment"``, each axis with its largest-magnitude component
+        positive). With ``align_parameter=False`` nothing is chosen, and
+        values other than ``"auto"`` raise ``ValueError``.
+    flip : sequence of int or None, default=None
+        An element of the residual group applied to the registration that
+        ``sign_method`` chose, named by the signs it puts on the codomain axes
+        (``n_dim`` values, each -1 or 1). In 2D ``(-1, -1)`` is the half turn.
+        In 3D ``(-1, -1, 1)`` is the half turn about the normal, and ``(1, -1,
+        -1)`` and ``(-1, 1, -1)`` turn the curve over (they reverse the
+        running direction). With ``sign_method="codomain"``, and with
+        ``"parameter"`` for ``"first_order"``, applying the same ``flip``
+        twice gives back the registration without it. With ``"parameter"`` for
+        ``"moment"``, whose anchor the codomain signs do not move, it gives
+        the result of applying it once. An odd number of -1 has no element
+        when ``reflect=False`` and raises ``ValueError``, as does any value
+        with ``align_parameter=False``.
     reflect : bool, default=False
         Reserved. Registration keeps the orientation (a proper codomain
         rotation) in every method; ``True`` raises ``NotImplementedError``.
@@ -263,6 +307,9 @@ class EllipticFourierAnalysis(
         norm: bool = True,
         norm_method: str | None = None,
         return_orientation_scale: bool = False,
+        *,
+        sign_method: str = "auto",
+        flip=None,
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
@@ -270,6 +317,8 @@ class EllipticFourierAnalysis(
         self.scale = scale
         self.scale_method = scale_method
         self.align_parameter = align_parameter
+        self.sign_method = sign_method
+        self.flip = flip
         self.reflect = reflect
         self.return_transform = return_transform
         self.n_jobs = n_jobs
@@ -356,6 +405,7 @@ class EllipticFourierAnalysis(
                 f"{sorted(str(m) for m in self._VALID_SCALE_METHODS)}, "
                 f"got '{scale_method}'"
             )
+        validate_values(sign_method=self.sign_method, flip=self.flip, n_dim=self.n_dim)
         if method is None:
             if return_extras:
                 raise ValueError(
@@ -365,6 +415,9 @@ class EllipticFourierAnalysis(
             return
         if self.reflect:
             raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
+        validate_sign_method(
+            self.sign_method, method, align_parameter=self.align_parameter
+        )
         if self.n_dim not in (2, 3):
             raise ValueError(
                 f"registration='{method}' applies to 2D/3D shape data only; "
@@ -372,6 +425,9 @@ class EllipticFourierAnalysis(
                 "data (normalization of n-D fields belongs to a separate "
                 "interface)."
             )
+        validate_flip(
+            self.flip, method, n_dim=self.n_dim, align_parameter=self.align_parameter
+        )
         allowed = self._SCALE_METHODS_BY_REGISTRATION[method]
         if scale_method not in allowed:
             raise ValueError(
@@ -673,13 +729,30 @@ class EllipticFourierAnalysis(
         if method is None:
             return np.hstack(_raw_rows()), SampleRecord()
 
+        flip = validate_flip(
+            self.flip, method, n_dim=n_dim, align_parameter=self.align_parameter
+        )
+
         if method == "moment":
             if return_extras:
                 raise NotImplementedError(
                     "return_transform is not yet implemented for registration='moment'."
                 )
             raw_flat = np.hstack(_raw_rows())
-            return moment_register(raw_flat, n_dim, scale=scale)
+            # The first-order block: the cosine and sine vectors of harmonic 1.
+            m1 = (
+                np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
+                if n_harmonics >= 1
+                else None
+            )
+            return moment_register(
+                raw_flat,
+                n_dim,
+                scale=scale,
+                sign_method=self.sign_method,
+                first_order_block=m1,
+                flip=flip,
+            )
 
         # method == "first_order"
         if not scale:
@@ -700,6 +773,7 @@ class EllipticFourierAnalysis(
         legacy_sm = (
             None if scale_method is None else self._SCALE_METHOD_TO_LEGACY[scale_method]
         )
+        sign_method = "parameter" if self.sign_method == "auto" else self.sign_method
         if n_dim == 2:
             an, bn, cn, dn, psi, s = self._normalize_2d(
                 cos_rows[0],
@@ -707,6 +781,8 @@ class EllipticFourierAnalysis(
                 cos_rows[1],
                 sin_rows[1],
                 scale_method=legacy_sm,
+                sign_method=sign_method,
+                flip=flip,
             )
             # A clockwise outline (negative registered first-order y-sine) is
             # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
@@ -738,6 +814,8 @@ class EllipticFourierAnalysis(
                 cos_rows[2],
                 sin_rows[2],
                 scale_method=legacy_sm,
+                sign_method=sign_method,
+                flip=flip,
             )
             rows = [an, bn, cn, dn, en, fn]
             extras = [alpha, beta, gamma, phi, s]
@@ -791,11 +869,24 @@ class EllipticFourierAnalysis(
         """
         return self._transform_single(X, t=t, duplicated_points=duplicated_points)
 
-    def _normalize_2d(self, an, bn, cn, dn, keep_start_point=False, scale_method=None):
+    def _normalize_2d(
+        self,
+        an,
+        bn,
+        cn,
+        dn,
+        keep_start_point=False,
+        scale_method=None,
+        sign_method="parameter",
+        flip=None,
+    ):
         """Normalize Fourier coefficients.
 
         ``scale_method`` accepts the legacy values ``"area"`` /
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
+        ``sign_method`` (``"parameter"`` or ``"codomain"``) chooses between
+        the two ends of the major axis, and ``flip`` (validated signs or
+        ``None``) applies the half turn after it (see the class docstring).
 
         Todo:
             - [ ] Procrustes alignment -> in coordinate values?
@@ -857,6 +948,22 @@ class EllipticFourierAnalysis(
 
         if keep_start_point:
             theta = 0
+        else:
+            # The residual group of degree 1: the identity and the half turn
+            # (codomain -I, start point moved by pi), which takes the other end
+            # of the major axis.
+            scores = {
+                "parameter": [shift_score(theta), shift_score(theta + np.pi)],
+                "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
+            }
+            half_turns = int(
+                choose_candidate(scores, sign_route(sign_method)).index == 1
+            )
+            if flip is not None and flip[0] < 0:
+                half_turns += 1
+            if half_turns % 2:
+                theta = theta + np.pi
+                psi = math.remainder(psi + np.pi, 2.0 * np.pi)
 
         coef_norm_list = []
         r_psi = rotation_matrix_2d(-psi)
@@ -940,11 +1047,26 @@ class EllipticFourierAnalysis(
         """
         return self._transform_single(X, t=t, duplicated_points=duplicated_points)
 
-    def _normalize_3d(self, an, bn, cn, dn, en, fn, scale_method=None):
+    def _normalize_3d(
+        self,
+        an,
+        bn,
+        cn,
+        dn,
+        en,
+        fn,
+        scale_method=None,
+        sign_method="parameter",
+        flip=None,
+    ):
         """Normalize 3D EFA coefficients.
 
         ``scale_method`` accepts the legacy values ``"area"`` /
         ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
+        ``sign_method`` (``"parameter"`` or ``"codomain"``) chooses between
+        the two ends of the major axis, keeping the running direction, and
+        ``flip`` (validated signs or ``None``) applies its element after it
+        (see the class docstring).
 
         Applies the 3-step normalization algorithm:
         1. Rescaling by a scale factor determined by ``scale_method``
@@ -1010,6 +1132,28 @@ class EllipticFourierAnalysis(
         # the coefficients is applied as it is; rebuilding it from the Euler
         # angles loses precision near beta = 0 or pi.
         Omega1 = frame1
+
+        # The residual group of degree 1 that keeps the running direction: the
+        # identity and the half turn about the normal (start point moved by
+        # pi), which takes the other end of the major axis.
+        half_turn = np.diag([-1.0, -1.0, 1.0])
+        scores = {
+            "parameter": [shift_score(phi1), shift_score(phi1 + np.pi)],
+            "codomain": [np.trace(Omega1), np.trace(Omega1 @ half_turn)],
+        }
+        if choose_candidate(scores, sign_route(sign_method)).index == 1:
+            Omega1 = Omega1 @ half_turn
+            phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
+            alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
+        reverse = False
+        if flip is not None:
+            # The element with codomain signs ``flip``: Omega1 -> Omega1 S,
+            # the start point moved by pi, and the parameter reversed.
+            shift, reverse = flip_parts(flip)
+            Omega1 = Omega1 @ np.diag(flip)
+            if shift:
+                phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
+            alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
         Omega1_inv = Omega1.T
 
         n_harmonics = len(an) - 1
@@ -1062,6 +1206,9 @@ class EllipticFourierAnalysis(
             Dn[k] = C_norm[1, 1]
             En[k] = C_norm[2, 0]
             Fn[k] = C_norm[2, 1]
+
+        if reverse:  # t -> -t: the sine coefficients change sign
+            Bn[1:], Dn[1:], Fn[1:] = -Bn[1:], -Dn[1:], -Fn[1:]
 
         return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale
 
