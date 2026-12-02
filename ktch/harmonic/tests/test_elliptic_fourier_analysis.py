@@ -3249,13 +3249,13 @@ class TestEllipticFourierRegistration:
         with pytest.raises(NotImplementedError, match="reflect"):
             efa.fit_transform([_make_ellipse(t_num=80)])
 
-    def test_reflect_with_moment_is_allowed(self):
-        # reflect=True is honored by moment registration (not gated).
+    def test_reflect_with_moment_not_implemented(self):
+        # reflect=True is reserved for every method, moment included.
         efa = EllipticFourierAnalysis(
             n_harmonics=4, n_dim=2, registration="moment", reflect=True
         )
-        out = efa.fit_transform([_make_ellipse(t_num=80)])
-        assert out.shape[1] == 4 * (4 + 1)
+        with pytest.raises(NotImplementedError, match="mirror one side"):
+            efa.fit_transform([_make_ellipse(t_num=80)])
 
 
 class TestNegligibleFirstHarmonic:

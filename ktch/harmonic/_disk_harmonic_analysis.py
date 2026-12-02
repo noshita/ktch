@@ -81,9 +81,9 @@ class DiskHarmonicAnalysis(
         applies it; ``align_parameter=False`` is not yet implemented and raises
         ``NotImplementedError``.
     reflect : bool, default=False
-        Whether to also remove reflection (chirality). Honored by ``"moment"``.
-        For ``"first_order"`` only ``reflect=False`` (orientation preserved) is
-        implemented; ``reflect=True`` raises ``NotImplementedError``.
+        Reserved. Registration keeps the orientation (a proper codomain
+        rotation) in every method; ``True`` raises ``NotImplementedError``.
+        To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the registration parameters as extra output columns. Reserved
         for a future release (planned: the in-plane ellipse angle ``theta_0``
@@ -195,14 +195,8 @@ class DiskHarmonicAnalysis(
             return_transform=self.return_transform,
             allow_first_order=True,
             align_parameter=self.align_parameter,
+            reflect=self.reflect,
         )
-        if method == "first_order" and self.reflect:
-            raise NotImplementedError(
-                "reflect=True is not yet implemented for "
-                "registration='first_order' in DHA; orientation is preserved. "
-                "Use registration='moment' for reflection removal, or "
-                "reflect=False."
-            )
 
     def _register(self, coef_flat):
         """Apply the configured registration to one flat coefficient vector."""
@@ -210,9 +204,7 @@ class DiskHarmonicAnalysis(
         if method is None:
             return coef_flat
         if method == "moment":
-            return moment_register(
-                coef_flat, self.n_dim, scale=self.scale, reflect=self.reflect
-            )
+            return moment_register(coef_flat, self.n_dim, scale=self.scale)
         if method == "first_order":
             return self._first_order_register(coef_flat)
         # reserved methods are rejected by _validate_registration.

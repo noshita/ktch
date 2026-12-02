@@ -965,8 +965,11 @@ class TestDHARegistration:
         with pytest.raises(NotImplementedError, match="align_parameter"):
             dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])
 
-    def test_reflect_first_order_not_implemented(self):
-        dha = DiskHarmonicAnalysis(n_harmonics=2, reflect=True)
+    @pytest.mark.parametrize("registration", ["first_order", "moment"])
+    def test_reflect_not_implemented(self, registration):
+        dha = DiskHarmonicAnalysis(
+            n_harmonics=2, registration=registration, reflect=True
+        )
         with pytest.raises(NotImplementedError, match="reflect"):
             dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])
 

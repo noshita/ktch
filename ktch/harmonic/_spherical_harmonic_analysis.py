@@ -115,10 +115,9 @@ class SphericalHarmonicAnalysis(
         parameterization as given; see
         :class:`SphericalHarmonicRegistration` for when that is appropriate.
     reflect : bool, default=False
-        Whether to also remove reflection (chirality). ``False`` enforces a
-        proper codomain rotation (``det=+1``); ``True`` allows an improper
-        rotation, canonicalizing chirality. Used with ``"moment"`` and
-        ``"first_order"``.
+        Reserved. Registration keeps the orientation (a proper codomain
+        rotation) in every method; ``True`` raises ``NotImplementedError``.
+        To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the registration parameters as extra output columns. Reserved
         for a future release (planned: the first-order ellipsoid orientation
@@ -219,6 +218,7 @@ class SphericalHarmonicAnalysis(
             allow_first_order=True,
             align_parameter=self.align_parameter,
             allow_align_parameter_false=True,
+            reflect=self.reflect,
         )
         if method == "first_order" and self.n_dim != 3:
             raise ValueError(
@@ -235,7 +235,6 @@ class SphericalHarmonicAnalysis(
             self._resolve_method(),
             scale=self.scale,
             scale_method=self.scale_method,
-            reflect=self.reflect,
             align_parameter=self.align_parameter,
         )
 
@@ -249,7 +248,6 @@ class SphericalHarmonicAnalysis(
             self.n_dim,
             scale=self.scale,
             scale_method=self.scale_method,
-            reflect=self.reflect,
             align_parameter=self.align_parameter,
         )
 
@@ -541,8 +539,9 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         warns when the degree-1 columns are not orthogonal. Ignored by
         ``"moment"``.
     reflect : bool, default=False
-        Whether to also remove reflection (chirality). ``False`` enforces a
-        proper codomain rotation (``det=+1``).
+        Reserved. Registration keeps the orientation (a proper codomain
+        rotation) in every method; ``True`` raises ``NotImplementedError``.
+        To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the estimated transform (planned: first-order ellipsoid
         orientation angles and scale) as extra output columns. Reserved;
@@ -614,6 +613,7 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             allow_first_order=True,
             align_parameter=self.align_parameter,
             allow_align_parameter_false=True,
+            reflect=self.reflect,
         )
         if method == "first_order" and self.n_dim != 3:
             raise ValueError(
@@ -629,7 +629,6 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
             self._resolved_method,
             scale=self.scale,
             scale_method=self.scale_method,
-            reflect=self.reflect,
             align_parameter=self.align_parameter,
         )
 
@@ -642,7 +641,7 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
 
 
 def _first_order_register_coef(
-    coef_flat, n_dim, *, scale, scale_method, reflect, align_parameter=True
+    coef_flat, n_dim, *, scale, scale_method, align_parameter=True
 ):
     """first_order registration of one flat real SPHARM coefficient vector."""
     coef_flat = np.asarray(coef_flat, dtype=float)
@@ -674,8 +673,8 @@ def _first_order_register_coef(
             if signs[i] < 0:
                 u_mat[:, i] = -u_mat[:, i]
                 w_mat[:, i] = -w_mat[:, i]
-        # Proper codomain rotation unless reflection is allowed.
-        if not reflect and np.linalg.det(u_mat) < 0:
+        # A proper codomain rotation.
+        if np.linalg.det(u_mat) < 0:
             u_mat[:, -1] = -u_mat[:, -1]
             w_mat[:, -1] = -w_mat[:, -1]
 
@@ -687,9 +686,7 @@ def _first_order_register_coef(
         # Codomain only: the parameterization is kept as given and each
         # parameter axis is sent to the codomain axis of the same name.
         rotated = mat.T
-        rot = _codomain_frame_from_degree1(
-            m1_xyz, reflect=reflect, size_tol=negligible_size(mat[:, 1:])
-        )
+        rot = _codomain_frame_from_degree1(m1_xyz, size_tol=negligible_size(mat[:, 1:]))
 
     # Codomain rotation + scale + translation removal.
     if scale:
@@ -715,7 +712,7 @@ def _first_order_register_coef(
     return out.ravel()
 
 
-def _codomain_frame_from_degree1(m1_xyz, *, reflect, size_tol=0.0):
+def _codomain_frame_from_degree1(m1_xyz, *, size_tol=0.0):
     """Codomain rotation sending the degree-1 columns to the codomain axes.
 
     The rows of the result are, as nearly as a rotation allows, the
@@ -729,11 +726,6 @@ def _codomain_frame_from_degree1(m1_xyz, *, reflect, size_tol=0.0):
     ----------
     m1_xyz : ndarray of shape (3, 3)
         Degree-1 block with columns for the parameter axes x, y, z.
-    reflect : bool
-        Whether an improper frame (left-handed degree-1 columns) may be
-        applied as-is, removing chirality. If ``False`` such input raises,
-        because a proper rotation cannot be reached without touching the
-        parameter sphere.
     size_tol : float, default=0.0
         Length at or below which a column is read as zero
         (:func:`~ktch.harmonic._registration.negligible_size`).
@@ -772,13 +764,12 @@ def _codomain_frame_from_degree1(m1_xyz, *, reflect, size_tol=0.0):
     # how far either is from what SPHARM-PDM computed in memory.
     u_n, _, vt_n = np.linalg.svd(unit_cols.T)
     rot = u_n @ vt_n
-    if np.linalg.det(rot) < 0 and not reflect:
+    if np.linalg.det(rot) < 0:
         raise ValueError(
             "align_parameter=False: the degree-1 columns form a left-handed "
             "frame, and a proper codomain rotation cannot map them to the "
             "codomain axes without also flipping the parameter sphere. Use "
-            "align_parameter=True, or reflect=True to allow an improper "
-            "rotation (which removes chirality)."
+            "align_parameter=True, or mirror the input first."
         )
     return rot
 
@@ -790,21 +781,19 @@ def _register_spharm_coef(
     *,
     scale,
     scale_method,
-    reflect,
     align_parameter=True,
 ):
     """Register one flat real SPHARM coefficient vector."""
     if method is None:
         return np.asarray(coef_flat, dtype=float)
     if method == "moment":
-        return moment_register(coef_flat, n_dim, scale=scale, reflect=reflect)
+        return moment_register(coef_flat, n_dim, scale=scale)
     if method == "first_order":
         return _first_order_register_coef(
             coef_flat,
             n_dim,
             scale=scale,
             scale_method=scale_method,
-            reflect=reflect,
             align_parameter=align_parameter,
         )
     raise NotImplementedError(f"registration='{method}' is not implemented yet.")

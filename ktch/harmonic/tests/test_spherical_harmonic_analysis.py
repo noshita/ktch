@@ -1222,35 +1222,42 @@ class TestSPHARMRegistration:
         raw = SphericalHarmonicAnalysis(
             n_harmonics=l_max, registration=None, n_jobs=1
         ).transform([X], theta_phi=[theta_phi])
-        # reflect=True: a random specimen's degree-1 frame may be left-handed.
+        # The degree-1 frame of this specimen is right-handed.
         with pytest.warns(UserWarning, match="not orthogonal"):
             from_mesh = SphericalHarmonicAnalysis(
                 n_harmonics=l_max,
                 registration="first_order",
                 align_parameter=False,
                 scale=False,
-                reflect=True,
                 n_jobs=1,
             ).transform([X], theta_phi=[theta_phi])
         with pytest.warns(UserWarning, match="not orthogonal"):
             from_coeffs = SphericalHarmonicRegistration(
-                method="first_order", align_parameter=False, scale=False, reflect=True
+                method="first_order", align_parameter=False, scale=False
             ).fit_transform(raw)
         assert_allclose(from_mesh, from_coeffs, atol=1e-12)
 
-    def test_reflect_first_order_allowed(self):
-        # reflect=True IS implemented for SPHARM first_order; it must not be gated.
+    @pytest.mark.parametrize("registration", ["first_order", "moment"])
+    def test_reflect_not_implemented(self, registration):
+        # reflect=True is reserved for every method.
         l_max = 3
         X, theta_phi, _ = _synthetic_sphere(l_max, 400, n_dim=3, seed=2)
         sha = SphericalHarmonicAnalysis(
             n_harmonics=l_max,
             n_dim=3,
-            registration="first_order",
+            registration=registration,
             reflect=True,
             n_jobs=1,
         )
-        out = sha.fit_transform([X], theta_phi=[theta_phi])
-        assert out.shape == (1, 3 * (l_max + 1) ** 2)
+        with pytest.raises(NotImplementedError, match="mirror one side"):
+            sha.fit_transform([X], theta_phi=[theta_phi])
+        raw = SphericalHarmonicAnalysis(
+            n_harmonics=l_max, registration=None, n_jobs=1
+        ).transform([X], theta_phi=[theta_phi])
+        with pytest.raises(NotImplementedError, match="mirror one side"):
+            SphericalHarmonicRegistration(
+                method=registration, reflect=True
+            ).fit_transform(raw)
 
     def test_invalid_scale_method_for_moment(self):
         sha = SphericalHarmonicAnalysis(
@@ -1632,23 +1639,14 @@ class TestAlignParameterFalse:
                 method="first_order", align_parameter=False
             ).fit_transform(raw)
 
-    def test_left_handed_frame_raises_unless_reflect(self, spharmpdm_flat):
+    def test_left_handed_frame_raises(self, spharmpdm_flat):
         mirrored = rotate_spharm_coeffs(
             spharmpdm_flat, np.diag([-1.0, 1.0, 1.0]), domain="codomain"
         )
-        with pytest.raises(ValueError, match="left-handed"):
+        with pytest.raises(ValueError, match="left-handed.*mirror the input"):
             SphericalHarmonicRegistration(
                 method="first_order", scale=False, align_parameter=False
             ).fit_transform(mirrored)
-        out = SphericalHarmonicRegistration(
-            method="first_order", scale=False, align_parameter=False, reflect=True
-        ).fit_transform(mirrored)
-        # Chirality removed: the improper frame maps the mirrored input onto
-        # the unmirrored registration.
-        ref = SphericalHarmonicRegistration(
-            method="first_order", scale=False, align_parameter=False
-        ).fit_transform(spharmpdm_flat)
-        assert_allclose(out, ref, atol=1e-12)
 
     @pytest.mark.parametrize(
         "scale_method", [None, "semi_major_axis", "ellipsoid_volume"]

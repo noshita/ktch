@@ -31,6 +31,7 @@ from sklearn.utils.parallel import Parallel, delayed
 from .._warnings import user_stacklevel
 from ._registration import (
     _DEGREE1_RATIO_TOL,
+    REFLECT_NOT_IMPLEMENTED,
     call_for_sample,
     moment_register,
     negligible_size,
@@ -95,10 +96,9 @@ class EllipticFourierAnalysis(
         Only ``True`` is implemented (it is always applied); ``False`` raises
         ``NotImplementedError``.
     reflect : bool, default=False
-        Whether to also remove reflection (chirality). Honored by
-        ``"moment"``. For ``"first_order"`` only ``reflect=False`` (orientation
-        preserved) is implemented; ``reflect=True`` raises
-        ``NotImplementedError``.
+        Reserved. Registration keeps the orientation (a proper codomain
+        rotation) in every method; ``True`` raises ``NotImplementedError``.
+        To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the registration parameters as extra output columns.
         Currently only for ``"first_order"`` with ``n_dim`` in ``(2, 3)``;
@@ -335,6 +335,8 @@ class EllipticFourierAnalysis(
                     "registration != None."
                 )
             return
+        if self.reflect:
+            raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
         if self.n_dim not in (2, 3):
             raise ValueError(
                 f"registration='{method}' applies to 2D/3D shape data only; "
@@ -360,13 +362,6 @@ class EllipticFourierAnalysis(
                 "align_parameter=False is not yet implemented; 'first_order' "
                 "always aligns the parameter domain (phase). Use "
                 "align_parameter=True."
-            )
-        if method == "first_order" and self.reflect:
-            raise NotImplementedError(
-                "reflect=True is not yet implemented for "
-                "registration='first_order' in EFA; orientation is preserved. "
-                "Use registration='moment' for reflection removal, or "
-                "reflect=False."
             )
 
     def fit(self, X, y=None):
@@ -629,7 +624,7 @@ class EllipticFourierAnalysis(
                     "return_transform is not yet implemented for registration='moment'."
                 )
             raw_flat = np.hstack(_raw_rows())
-            return moment_register(raw_flat, n_dim, scale=scale, reflect=self.reflect)
+            return moment_register(raw_flat, n_dim, scale=scale)
 
         # method == "first_order"
         if not scale:

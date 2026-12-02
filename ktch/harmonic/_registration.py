@@ -118,6 +118,13 @@ def infer_l_max(n_features, n_dim):
     return l_max
 
 
+REFLECT_NOT_IMPLEMENTED = (
+    "reflect=True is not implemented: registration keeps the orientation (a "
+    "proper codomain rotation) in every method. To compare mirror images, "
+    "mirror one side before registration."
+)
+
+
 def validate_registration(
     method,
     scale_method,
@@ -128,6 +135,7 @@ def validate_registration(
     allow_first_order,
     align_parameter=True,
     allow_align_parameter_false=False,
+    reflect=False,
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
 
@@ -155,6 +163,9 @@ def validate_registration(
     allow_align_parameter_false : bool, default=False
         Whether ``align_parameter=False`` is implemented for this estimator.
         Where it is not, ``False`` raises rather than silently aligning.
+    reflect : bool, default=False
+        Whether reflection removal is requested. Not implemented for any
+        method; ``True`` raises.
 
     Raises
     ------
@@ -163,8 +174,8 @@ def validate_registration(
         ``scale_method``, or ``return_transform`` with ``method=None``.
     NotImplementedError
         For reserved methods, unimplemented ``first_order``,
-        ``return_transform``, or ``align_parameter=False`` where it is not
-        implemented.
+        ``return_transform``, ``align_parameter=False`` where it is not
+        implemented, or ``reflect=True``.
     """
     if method not in _VALID_REGISTRATIONS:
         raise ValueError(
@@ -179,6 +190,8 @@ def validate_registration(
         if return_transform:
             raise ValueError("return_transform requires registration != None.")
         return
+    if reflect:
+        raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
     if method == "first_order" and not allow_first_order:
         raise NotImplementedError(
             "registration='first_order' is not yet implemented for this "
@@ -214,7 +227,6 @@ def validate_registration(
 
 def moment_frame(
     vectors: npt.NDArray[np.float64],
-    reflect: bool = False,
 ) -> tuple[npt.NDArray[np.float64], float, npt.NDArray[np.float64]]:
     """Principal-axis frame from the second moment of coefficient vectors.
 
@@ -227,9 +239,6 @@ def moment_frame(
     ----------
     vectors : ndarray of shape (n_modes, n_dim)
         Coefficient vectors of all non-constant modes (one row per mode).
-    reflect : bool, default=False
-        If ``False``, force a proper rotation (``det = +1``) by flipping the
-        least-significant axis when needed.
 
     Returns
     -------
@@ -269,8 +278,8 @@ def moment_frame(
             if col[k] < 0:
                 Q[:, j] = -col
 
-    # Proper rotation unless reflection is explicitly allowed.
-    if not reflect and n_dim > 0 and np.linalg.det(Q) < 0:
+    # A proper rotation: flip the least-significant axis when needed.
+    if n_dim > 0 and np.linalg.det(Q) < 0:
         Q[:, -1] = -Q[:, -1]
 
     size = float(np.sqrt(np.sum(np.clip(w, 0.0, None))))
@@ -282,7 +291,6 @@ def moment_register(
     n_dim: int,
     *,
     scale: bool = True,
-    reflect: bool = False,
 ) -> npt.NDArray[np.float64]:
     """Apply moment-based codomain registration to a flat coefficient vector.
 
@@ -300,8 +308,6 @@ def moment_register(
     scale : bool, default=True
         Divide by ``centroid_size`` (shape space) when ``True``; keep size
         (form space) when ``False``.
-    reflect : bool, default=False
-        Allow improper rotations (remove chirality) when ``True``.
 
     Returns
     -------
@@ -318,7 +324,7 @@ def moment_register(
     mat = coef_flat.reshape(n_dim, n_modes).copy()
 
     vectors = mat[:, 1:].T  # exclude the constant (translation) mode
-    Q, size, _ = moment_frame(vectors, reflect=reflect)
+    Q, size, _ = moment_frame(vectors)
 
     mat[:, 0] = 0.0  # remove translation
     rotated = Q.T @ mat
@@ -375,8 +381,9 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         parameterization as given; concrete registrations state whether they
         implement it.
     reflect : bool, default=False
-        Whether to also remove reflection (chirality). ``False`` enforces a
-        proper rotation.
+        Reserved. Registration keeps the orientation (a proper codomain
+        rotation) in every method; ``True`` raises ``NotImplementedError``.
+        To compare mirror images, mirror one side before registration.
     return_transform : bool, default=False
         Append the estimated transform as extra output columns. Reserved for a
         future release; ``True`` raises ``NotImplementedError``.

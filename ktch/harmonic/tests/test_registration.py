@@ -35,30 +35,24 @@ class TestMomentFrame:
         # size = sqrt(trace(M)) = sqrt(sum of squared coefficients)
         assert size == pytest.approx(np.sqrt(np.sum(vectors**2)), rel=1e-10)
 
-    def test_reflect_allows_improper(self):
-        # This seed yields a det=-1 (improper) frame, exercising the branch
-        # where reflect=True suppresses the proper-rotation flip.
+    def test_frame_is_proper_when_the_eigenvectors_are_not(self):
+        # This seed yields a det=-1 (improper) eigenvector frame; the frame is
+        # made proper by flipping the least-significant axis.
         rng = np.random.default_rng(2)
         vectors = rng.standard_normal((60, 3))
-        Q, _, _ = moment_frame(vectors, reflect=True)
+        Q, _, _ = moment_frame(vectors)
         assert_allclose(Q.T @ Q, np.eye(3), atol=1e-10)
-        assert np.linalg.det(Q) == pytest.approx(-1.0, abs=1e-10)
+        assert np.linalg.det(Q) == pytest.approx(1.0, abs=1e-10)
 
-    def test_reflect_invariance_under_mirror(self):
-        # reflect=True maps a shape and its mirror image to the same registered
-        # coefficients; reflect=False (chirality-preserving) does not.
+    def test_a_mirror_image_stays_a_mirror_image(self):
+        # The rotation is proper, so a shape and its mirror image do not
+        # register to the same coefficients.
         rng = np.random.default_rng(2)
         mat = rng.standard_normal((3, 8))  # (n_dim=3, n_modes); col 0 = constant
         mirror = np.diag([-1.0, 1.0, 1.0])
-        mat_m = mirror @ mat
-
-        reg = moment_register(mat.ravel(), 3, scale=True, reflect=True)
-        reg_m = moment_register(mat_m.ravel(), 3, scale=True, reflect=True)
-        assert_allclose(reg, reg_m, atol=1e-9)
-
-        reg_nf = moment_register(mat.ravel(), 3, scale=True, reflect=False)
-        reg_m_nf = moment_register(mat_m.ravel(), 3, scale=True, reflect=False)
-        assert np.max(np.abs(reg_nf - reg_m_nf)) > 1e-3
+        reg = moment_register(mat.ravel(), 3, scale=True)
+        reg_m = moment_register((mirror @ mat).ravel(), 3, scale=True)
+        assert np.max(np.abs(reg - reg_m)) > 1e-3
 
 
 class TestMomentRegisterInvariance:
@@ -78,8 +72,8 @@ class TestMomentRegisterInvariance:
         mat2[:, 0] = mat2[:, 0] + t  # translation enters the constant mode
         flat2 = mat2.ravel()
 
-        r1 = moment_register(flat1, n_dim, scale=True, reflect=False)
-        r2 = moment_register(flat2, n_dim, scale=True, reflect=False)
+        r1 = moment_register(flat1, n_dim, scale=True)
+        r2 = moment_register(flat2, n_dim, scale=True)
         assert_allclose(r1, r2, atol=1e-8)
 
     def test_translation_removed(self):
