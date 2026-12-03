@@ -97,7 +97,8 @@ class EllipticFourierAnalysis(
         data with ``"first_order"`` and leaves other dimensions unregistered
         (``None``). ``None`` returns raw coefficients. ``"first_order"`` uses
         the 1st-harmonic ellipse; ``"moment"`` uses the inertia tensor of all
-        coefficients. Registration applies to 2D/3D shape data only.
+        coefficients. Both remove translation: the offsets (index 0 of each
+        axis) hold 0. Registration applies to 2D/3D shape data only.
         `registration` must be ``None`` for``n_dim`` not in ``(2, 3)``.
     scale : bool, default=True
         Whether registration removes size. ``False`` keeps size.
@@ -123,9 +124,7 @@ class EllipticFourierAnalysis(
           clockwise is reversed (``t -> -t``) so that the same shape digitized
           in either direction gives the same coefficients (unless
           ``reversal="never"``; see :func:`orient_counterclockwise` for how
-          this compares with the outline's signed area). The offsets (index 0,
-          the position) are the exception: they are a weighted mean of the
-          points, and the weights depend on the direction. The running
+          this compares with the outline's signed area). The running
           direction of a 3D curve is kept unless ``reversal="align"``.
         - ``False`` keeps the parameterization of the input, its start point
           and running direction included, and rotates the codomain by the
@@ -248,6 +247,9 @@ class EllipticFourierAnalysis(
 
         - 2D: Appends ``[psi, scale]`` to the end of the coefficient vector.
         - 3D: Appends ``[alpha, beta, gamma, phi, scale]`` to the end.
+
+        The columns do not hold the position: the offsets of
+        ``registration=None`` give it.
     n_jobs: int, default=None
         The number of jobs to run in parallel. None means 1 unless in a
         joblib.parallel_backend context. -1 means using all processors.
@@ -943,8 +945,8 @@ class EllipticFourierAnalysis(
         """``align_parameter=False``: rotate the codomain by the polar factor of ``M1``.
 
         The parameterization is kept; every harmonic ``k >= 1`` becomes
-        ``R C_k / scale`` with ``R`` from :func:`first_order_polar_frame`. The
-        offsets (index 0) are kept as ``align_parameter=True`` keeps them.
+        ``R C_k / scale`` with ``R`` from :func:`first_order_polar_frame`, and
+        the offsets (index 0) hold 0.
         """
         n_dim = len(cos_rows)
         rotation, sigma = first_order_polar_frame(
@@ -963,8 +965,8 @@ class EllipticFourierAnalysis(
         sin = rotation @ np.array([row[1:] for row in sin_rows]) / s
         rows = []
         for d in range(n_dim):
-            rows.append(np.append(cos_rows[d][0], cos[d]))
-            rows.append(np.append(sin_rows[d][0], sin[d]))
+            rows.append(np.append(0.0, cos[d]))
+            rows.append(np.append(0.0, sin[d]))
         return np.hstack(rows)
 
     def _transform_single_2d(
@@ -1009,7 +1011,8 @@ class EllipticFourierAnalysis(
         Returns
         -------
         An, Bn, Cn, Dn : np.ndarray
-            Normalized coefficient arrays (offset + harmonics).
+            Normalized coefficient arrays (the offset, which holds 0, then the
+            harmonics).
         psi : float
             Orientation (phase) of the 1st ellipse in radians.
         scale : float
@@ -1074,12 +1077,8 @@ class EllipticFourierAnalysis(
                 coef_norm_list.append(coef_norm_tmp.reshape(-1))
 
             coef_norm = np.stack(coef_norm_list)
-            return (
-                np.append(an[0], coef_norm[:, 0]),
-                np.append(bn[0], coef_norm[:, 1]),
-                np.append(cn[0], coef_norm[:, 2]),
-                np.append(dn[0], coef_norm[:, 3]),
-            )
+            # Index 0, the offsets, holds 0: registration removes translation.
+            return tuple(np.append(0.0, coef_norm[:, j]) for j in range(4))
 
         choice = None
         if keep_start_point:
@@ -1136,12 +1135,8 @@ class EllipticFourierAnalysis(
         # Axes are ordered [cos0, sin0, cos1, sin1, ...] per coordinate.
         axes = coef_core.reshape([n_axes, -1])
 
-        # Offsets sit at index 0 of the cos rows. Registered coefficients are
-        # translation-free (centered), so the stored offset is dropped.
-        offsets = axes[::2, 0].copy()
-        method, _, _, _ = self._resolve_registration()
-        if method is not None:
-            offsets[:] = 0.0
+        # Offsets sit at index 0 of the cos rows.
+        offsets = axes[::2, 0]
 
         # (n_dim, n_harmonics)
         cos_coefs = axes[::2, 1:]
@@ -1281,12 +1276,9 @@ class EllipticFourierAnalysis(
             En = np.empty_like(en)
             Fn = np.empty_like(fn)
 
-            An[0] = an[0]
-            Bn[0] = bn[0]
-            Cn[0] = cn[0]
-            Dn[0] = dn[0]
-            En[0] = en[0]
-            Fn[0] = fn[0]
+            # Index 0, the offsets, holds 0: registration removes translation.
+            for coef in (An, Bn, Cn, Dn, En, Fn):
+                coef[0] = 0.0
 
             for k in range(1, n_harmonics + 1):
                 # Build 3x2 coefficient matrix

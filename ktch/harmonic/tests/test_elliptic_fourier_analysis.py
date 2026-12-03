@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from numpy.testing import assert_array_almost_equal
+from numpy.testing import assert_array_almost_equal, assert_array_equal
 from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
 
@@ -69,17 +69,7 @@ def test_transform(norm, set_output):
     efa2 = EllipticFourierAnalysis(n_harmonics=n_harmonics, norm=norm)
     coef2 = efa2.fit_transform(X_reconstructed, t=T)
 
-    if norm:
-        # DC offsets (a0, c0) change because inverse_transform centers the
-        # output; compare only the harmonic coefficients.
-        n_cols = n_harmonics + 1
-        # harmonic columns: skip a0 (col 0) and c0 (col 2*n_cols)
-        mask = np.ones(coef1_arr.shape[1], dtype=bool)
-        mask[0] = False
-        mask[2 * n_cols] = False
-        assert_array_almost_equal(coef1_arr[:, mask], coef2[:, mask], decimal=4)
-    else:
-        assert_array_almost_equal(coef1_arr, coef2, decimal=4)
+    assert_array_almost_equal(coef1_arr, coef2, decimal=4)
 
 
 @pytest.mark.parametrize("n_jobs", [None, 1, 3])
@@ -212,15 +202,15 @@ def test_orientation_and_scale_2d(export_figures=False):
     cos = np.cos(np.tensordot(np.arange(1, n_harmonics + 1, 1), t, 0))
     sin = np.sin(np.tensordot(np.arange(1, n_harmonics + 1, 1), t, 0))
 
-    a0, an = coef_est[0, 0], coef_est[0, 1:]
-    _, bn = coef_est[1, 0], coef_est[1, 1:]
-    c0, cn = coef_est[2, 0], coef_est[2, 1:]
-    _, dn = coef_est[3, 0], coef_est[3, 1:]
+    an, bn, cn, dn = coef_est[:, 1:]
     x = np.dot(an, cos) + np.dot(bn, sin)
     y = np.dot(cn, cos) + np.dot(dn, sin)
     X_coords_est = np.stack([x, y], 1)
 
-    x_o_est = np.array([a0 / 2, c0 / 2])
+    # The registered offsets hold 0: the position is in the offsets of the
+    # unregistered coefficients.
+    raw = EllipticFourierAnalysis(n_harmonics=n_harmonics, registration=None)
+    x_o_est = raw.fit_transform([X_coords])[0].reshape(4, -1)[::2, 0] / 2
 
     X_coords_recon = (
         np.dot(
@@ -968,8 +958,7 @@ class TestNormMethodParameter:
         with pytest.raises(ValueError, match="(?i)degenerate"):
             efa._normalize_3d(an, bn, cn, dn, en, fn)
 
-    def test_dc_components_preserved(self):
-        """Offset (index 0) are preserved unchanged through normalization."""
+    def test_offsets_hold_zero(self):
         n_harmonics = 6
         X_coords, _ = _make_3d_outline(
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
@@ -978,17 +967,11 @@ class TestNormMethodParameter:
         efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
         coef = efa.fit_transform([X_coords], t=None)[0]
         arrays = coef.reshape(6, n_harmonics + 1)
-        an, bn, cn, dn, en, fn = arrays
+        assert np.any(arrays[::2, 0] != 0)
 
-        An, Bn, Cn, Dn, En, Fn, *_ = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        normalized = efa._normalize_3d(*arrays)[:6]
 
-        # Offset components should be the originals (not normalized by scale)
-        assert An[0] == pytest.approx(an[0], abs=1e-10)
-        assert Bn[0] == pytest.approx(bn[0], abs=1e-10)
-        assert Cn[0] == pytest.approx(cn[0], abs=1e-10)
-        assert Dn[0] == pytest.approx(dn[0], abs=1e-10)
-        assert En[0] == pytest.approx(en[0], abs=1e-10)
-        assert Fn[0] == pytest.approx(fn[0], abs=1e-10)
+        assert_array_equal([row[0] for row in normalized], np.zeros(6))
 
     def test_known_ellipse_normalization(self):
         """Normalization of a known synthetic ellipse produces correct canonical form.
@@ -1332,18 +1315,16 @@ class TestNormalize3dInvariance:
         efa_raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
         coef_recon = efa_raw.fit_transform(X_recon, t=t_uniform)
 
-        # Compare harmonics (skip DC since norm=True zeroes it in inverse)
-        coef_norm_harmonics = coef_norm.reshape(-1, 6, n_harmonics + 1)[:, :, 1:]
-        coef_recon_harmonics = coef_recon.reshape(-1, 6, n_harmonics + 1)[:, :, 1:]
-
-        assert_array_almost_equal(coef_norm_harmonics, coef_recon_harmonics, decimal=3)
+        assert_array_almost_equal(coef_norm, coef_recon, decimal=3)
 
     def test_orientation_scale_return(self):
         """return_orientation_scale=True produces correct shape and recoverable params.
 
         To reconstruct the original outline from normalized coefficients, we must
         undo normalization: evaluate the Fourier series at (t + phi) to undo the
-        phase shift, then apply Omega rotation and scale, and add back the centroid.
+        phase shift, then apply Omega rotation and scale, and add back the position.
+        The registered offsets hold 0: the position is in the offsets of the
+        unregistered coefficients.
 
         We use explicit uniform t (matching _make_3d_outline's parameterization)
         so that the Fourier coefficients exactly represent the input curve,
@@ -1386,9 +1367,10 @@ class TestNormalize3dInvariance:
         Omega = rotation_matrix_3d_euler_zxz(alpha, beta, gamma)
         X_denorm = scale * (Omega @ X_norm.T).T
 
-        # Add back centroid
-        centroid = np.array([An[0] / 2, Cn[0] / 2, En[0] / 2])
-        X_denorm += centroid
+        raw = EllipticFourierAnalysis(
+            n_dim=3, n_harmonics=n_harmonics, registration=None
+        ).fit_transform([X_coords], t=[t_uniform])[0]
+        X_denorm += raw.reshape(6, -1)[::2, 0] / 2
 
         # Should be close to the original (allowing Fourier truncation error)
         assert wasserstein_distance_nd(X_coords, X_denorm) < 0.5
@@ -1621,7 +1603,7 @@ class TestAreaNormalizationRegression:
     # Snapshot: _make_3d_outline(n_harmonics=6, rng=default_rng(42)), norm=True
     _EXPECTED_COEF = np.array(
         [
-            1.8786552291066896e00,
+            0.0000000000000000e00,
             7.1132061354573461e-01,
             -4.5121831200360389e-02,
             1.4001074457204735e-01,
@@ -1635,7 +1617,7 @@ class TestAreaNormalizationRegression:
             -1.9123669095413815e-02,
             8.2438007461943338e-02,
             -4.6306646983379114e-02,
-            -2.8999777542514638e-01,
+            0.0000000000000000e00,
             -5.9708108496739358e-17,
             1.6544642156530845e-01,
             -5.4420755687897289e-02,
@@ -1649,7 +1631,7 @@ class TestAreaNormalizationRegression:
             1.0763893995449973e-01,
             -8.1717978045931818e-03,
             -6.8784209336682695e-02,
-            1.7974788536400992e00,
+            0.0000000000000000e00,
             4.7567192765557821e-16,
             1.1242898267920340e-01,
             1.0426053481719225e-01,
@@ -2397,14 +2379,12 @@ class TestCoplanar3dNormalization:
         )
         n_harmonics = 6
         efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=True)
-        harmonics = np.ones(6 * (n_harmonics + 1), dtype=bool)
-        harmonics[:: n_harmonics + 1] = False  # the offsets turn with the contour
         outs = []
         for ang in np.linspace(0, 2 * np.pi, 72, endpoint=False):
             c, s = np.cos(ang), np.sin(ang)
             rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
             X = np.column_stack([contour, np.zeros_like(t)]) @ (flip @ rz).T
-            outs.append(efa.fit_transform([X])[0][harmonics])
+            outs.append(efa.fit_transform([X])[0])
         outs = np.array(outs)
         np.testing.assert_allclose(
             outs, np.broadcast_to(outs[0], outs.shape), atol=1e-12
@@ -2595,10 +2575,7 @@ class TestExtremeScales:
         assert_array_almost_equal(coef_big / 1e6, coef_1, decimal=6)
 
     def test_norm_invariant_to_scale_2d(self):
-        """Normalized 2D harmonic coefficients (n>=1) are identical at any scale.
-
-        DC offsets (n=0) are not normalized and scale with coordinates.
-        """
+        """Normalized 2D coefficients are identical at any scale."""
         t = np.linspace(0, 2 * np.pi, 101)[:-1]
         base = np.stack([2 * np.cos(t), np.sin(t)], axis=1)
 
@@ -2607,16 +2584,11 @@ class TestExtremeScales:
         coef_big = efa.fit_transform([base * 1e6])
         coef_small = efa.fit_transform([base * 1e-6])
 
-        # Extract harmonic coefficients only (skip DC offset at index 0 of each block)
-        n = efa.n_harmonics + 1
-        harm_idx = np.concatenate([np.arange(b * n + 1, (b + 1) * n) for b in range(4)])
-        assert_array_almost_equal(coef_big[0, harm_idx], coef_1[0, harm_idx], decimal=6)
-        assert_array_almost_equal(
-            coef_small[0, harm_idx], coef_1[0, harm_idx], decimal=6
-        )
+        assert_array_almost_equal(coef_big, coef_1, decimal=6)
+        assert_array_almost_equal(coef_small, coef_1, decimal=6)
 
     def test_norm_invariant_to_scale_3d(self):
-        """Normalized 3D harmonic coefficients (n>=1) are identical at any scale."""
+        """Normalized 3D coefficients are identical at any scale."""
         t = np.linspace(0, 2 * np.pi, 101)[:-1]
         base = np.stack([2 * np.cos(t), np.sin(t), 0.5 * np.cos(2 * t)], axis=1)
 
@@ -2624,9 +2596,7 @@ class TestExtremeScales:
         coef_1 = efa.fit_transform([base])
         coef_big = efa.fit_transform([base * 1e6])
 
-        n = efa.n_harmonics + 1
-        harm_idx = np.concatenate([np.arange(b * n + 1, (b + 1) * n) for b in range(6)])
-        assert_array_almost_equal(coef_big[0, harm_idx], coef_1[0, harm_idx], decimal=6)
+        assert_array_almost_equal(coef_big, coef_1, decimal=6)
 
 
 class TestNonFiniteInput:
@@ -2766,16 +2736,12 @@ class TestClockwise2dFirstOrder:
     def test_reversed_tracing_gives_the_same_coefficients(self):
         # A closed point list reversed with its first point kept is the same
         # outline traced the other way round, with the same start point.
-        # The offsets (column 0 of each axis) are a weighted mean of the
-        # points that depends on the tracing order; compare the harmonics.
         efa = EllipticFourierAnalysis(n_harmonics=8, registration="first_order")
-        harmonics = np.ones(4 * 9, dtype=bool)
-        harmonics[::9] = False
         for X in _load_wings_as_list(n_specimens=5):
             X = np.asarray(X, dtype=float)
             closed = np.vstack([X, X[:1]])
-            ccw = efa.fit_transform([closed])[0][harmonics]
-            cw = efa.fit_transform([closed[::-1]])[0][harmonics]
+            ccw = efa.fit_transform([closed])[0]
+            cw = efa.fit_transform([closed[::-1]])[0]
             np.testing.assert_allclose(cw, ccw, atol=1e-8)
 
     def test_registered_first_harmonic_is_counterclockwise(self):
@@ -2856,8 +2822,7 @@ class TestAlignParameterFalse:
         R = u @ vt  # the rotation that best maps A to B
         assert np.linalg.det(R) == pytest.approx(1.0)
         np.testing.assert_allclose(B, R @ A, atol=1e-10 * np.abs(A).max())
-        # The offsets are kept as align_parameter=True keeps them.
-        np.testing.assert_array_equal(out[0], raw[0])
+        np.testing.assert_array_equal(out[0], 0.0)
 
     def test_registered_first_harmonic_is_symmetric_positive_definite_2d(self):
         X = self._wing()
@@ -3447,6 +3412,27 @@ class TestEllipticFourierRegistration:
         ).fit_transform([coords])
         assert np.linalg.norm(form) > np.linalg.norm(shape)
 
+    @pytest.mark.parametrize(
+        "registration, align_parameter",
+        [("first_order", True), ("first_order", False), ("moment", True)],
+    )
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_registration_removes_translation(
+        self, n_dim, registration, align_parameter
+    ):
+        t = np.linspace(0, 2 * np.pi, 200, endpoint=False)
+        X = np.c_[3 * np.cos(t) + 0.3 * np.cos(2 * t), np.sin(t) + 0.2 * np.sin(3 * t)]
+        if n_dim == 3:
+            X = np.c_[X, 0.3 * np.sin(2 * t) + 0.1 * np.cos(3 * t)]
+        efa = EllipticFourierAnalysis(
+            n_harmonics=6,
+            n_dim=n_dim,
+            registration=registration,
+            align_parameter=align_parameter,
+        )
+        out = efa.fit_transform([X + 5.0])[0]
+        assert_array_equal(out.reshape(2 * n_dim, -1)[:, 0], 0.0)
+
     def test_conflict_norm_and_registration(self):
         efa = EllipticFourierAnalysis(n_harmonics=4, norm=False, registration="moment")
         with pytest.raises(ValueError, match="norm.*registration"):
@@ -3591,10 +3577,9 @@ class TestNegligibleFirstHarmonic:
             n_harmonics=6, n_dim=n_dim, align_parameter=align_parameter
         )
         ref = efa.fit_transform([X])
-        harmonics = np.arange(ref.shape[1]) % 7 != 0  # the offsets keep the units
         for factor in (1e-8, 1e8):
             out = efa.fit_transform([X * factor])
-            assert_array_almost_equal(out[:, harmonics], ref[:, harmonics], decimal=12)
+            assert_array_almost_equal(out, ref, decimal=12)
 
 
 class TestInverseTransformInputType:

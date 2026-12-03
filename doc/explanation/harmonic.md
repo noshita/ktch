@@ -32,9 +32,10 @@ The first harmonic ($n=1$) captures the overall elliptical shape, while higher h
 
 ### Normalization
 
-Raw EFA coefficients contain information about size, rotation, and starting point.
+Raw EFA coefficients contain information about position, size, rotation, and starting point.
 For shape analysis, coefficients are typically normalized to remove these effects:
 
+- Position normalization: Set the offsets ($A_0$, $C_0$) to 0
 - Size normalization: Scale so the first harmonic has unit semi-major axis
 - Rotation normalization: Rotate so the first harmonic is aligned with a reference axis
 - Starting point normalization: Adjust phase to a standard starting point
@@ -82,6 +83,7 @@ coefficients_3d = efa_3d.fit_transform(outlines_3d)
 ```
 
 3D normalization follows the algorithm described in Godefroy et al. (2012), removing size, orientation, and starting point variation from the first-harmonic ellipse.
+As in 2D, it also sets the offsets to 0.
 
 ### General Codomain Dimension
 

@@ -315,7 +315,7 @@ This tutorial demonstrated a complete pipeline for extracting outlines from imag
 
 ### Inconsistent orientation
 
-EFA's default registration reverses clockwise outlines, and their direction changes only the offsets (the position).
+EFA's default registration reverses clockwise outlines and gives the same coefficients for either direction.
 The settings that keep each outline's direction (`align_parameter=False`, `reversal="never"`) and `registration="moment"` need the outlines traced alike.
 Orient them with `orient_counterclockwise`, which reverses an outline whose signed area is negative and keeps its first point.
 
