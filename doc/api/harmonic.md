@@ -46,6 +46,7 @@
    
    harmonic.canonical_form_report
    harmonic.disk_harm
+   harmonic.flip_distances
    harmonic.orient_counterclockwise
    harmonic.rotate_spharm_coeffs
    harmonic.rotation_matrix_2d

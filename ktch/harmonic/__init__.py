@@ -24,6 +24,7 @@ from ._elliptic_fourier_analysis import (
     orient_counterclockwise,
     rotation_matrix_2d,
 )
+from ._flip_distances import flip_distances
 from ._registration import SignAmbiguityWarning
 from ._spherical_harmonic_analysis import (
     SphericalHarmonicAnalysis,
@@ -39,6 +40,7 @@ __all__ = [
     "disk_harm",
     "xy2polar",
     "EllipticFourierAnalysis",
+    "flip_distances",
     "orient_counterclockwise",
     "rotation_matrix_2d",
     "SignAmbiguityWarning",

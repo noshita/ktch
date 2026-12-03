@@ -283,7 +283,7 @@ class _Layout:
         self.kind = kind  # "efa", "dha" or "spharm"
 
     @classmethod
-    def of(cls, estimator, width):
+    def of(cls, estimator, width, user="canonical_form_report"):
         supported = (
             EllipticFourierAnalysis,
             DiskHarmonicAnalysis,
@@ -298,9 +298,7 @@ class _Layout:
             )
         n_dim = estimator.n_dim
         if n_dim not in (2, 3):
-            raise ValueError(
-                f"canonical_form_report applies to 2D/3D shape data; got n_dim={n_dim}."
-            )
+            raise ValueError(f"{user} applies to 2D/3D shape data; got n_dim={n_dim}.")
         if isinstance(estimator, EllipticFourierAnalysis):
             n_coeffs = 2 * (estimator.n_harmonics + 1)
             base = n_dim * n_coeffs
@@ -329,9 +327,7 @@ class _Layout:
             registration = estimator._resolve_method(l_max=harmonics)
             layout = cls(n_dim, (harmonics + 1) ** 2, registration, True, "spharm")
         if harmonics < 1:
-            raise ValueError(
-                "canonical_form_report needs the degree-1 modes (n_harmonics >= 1)."
-            )
+            raise ValueError(f"{user} needs the degree-1 modes (n_harmonics >= 1).")
         return layout
 
     def _matrices(self, coeffs):
