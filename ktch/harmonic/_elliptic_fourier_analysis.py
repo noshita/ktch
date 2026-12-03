@@ -699,10 +699,11 @@ class EllipticFourierAnalysis(
                 (alpha, beta, gamma, phi, scale).
 
             Orientation/scale columns, if present, are ignored for reconstruction.
+            A DataFrame is read by position, whatever its index.
         t_num : int, default = 100
             Number of coordinate values.
         as_frame : bool, default = False
-            If True, return pd.DataFrame.
+            If True, return pd.DataFrame. It sets the type of the output only.
 
         Returns
         -------
@@ -710,30 +711,21 @@ class EllipticFourierAnalysis(
             Coordinate values reconstructed from the elliptic Fourier coefficients.
 
         """
-        X_list = []
-        sp_num = X_transformed.shape[0]
+        coefs = np.asarray(X_transformed, dtype=float)
+        X_list = [self._inverse_transform_single(coef, t_num=t_num) for coef in coefs]
+
+        if not as_frame:
+            return np.stack(X_list)
+
         col_names = _coord_names(self.n_dim)
+        df_list = []
+        for i, X in enumerate(X_list):
+            df_X = pd.DataFrame(X, columns=col_names)
+            df_X["coord_id"] = list(range(len(X)))
+            df_X["specimen_id"] = i
+            df_list.append(df_X)
 
-        for i in range(sp_num):
-            if as_frame:
-                coef = X_transformed.loc[i]
-                X = self._inverse_transform_single(coef, t_num=t_num)
-                df_X = pd.DataFrame(X, columns=col_names)
-                df_X["coord_id"] = list(range(len(X)))
-                df_X["specimen_id"] = i
-                X_list.append(df_X)
-            else:
-                coef = X_transformed[i]
-                X = self._inverse_transform_single(coef, t_num=t_num)
-                X_list.append(X)
-
-        if as_frame:
-            X_coords = pd.concat(X_list)
-            X_coords = X_coords.set_index(["specimen_id", "coord_id"])
-        else:
-            X_coords = np.stack(X_list)
-
-        return X_coords
+        return pd.concat(df_list).set_index(["specimen_id", "coord_id"])
 
     ###########################################################
     #

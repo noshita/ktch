@@ -61,12 +61,9 @@ def test_transform(norm, set_output):
     coef1 = efa.fit_transform(X)
 
     # round-trip: inverse_transform -> re-fit_transform
-    if set_output == "pandas":
-        coef1_arr = coef1.to_numpy()
-    else:
-        coef1_arr = coef1
+    coef1_arr = np.asarray(coef1)
 
-    X_reconstructed = efa.inverse_transform(coef1_arr, t_num=t_num)
+    X_reconstructed = efa.inverse_transform(coef1, t_num=t_num)
     T = [np.linspace(2 * np.pi / t_num, 2 * np.pi, t_num)] * len(X)
 
     efa2 = EllipticFourierAnalysis(n_harmonics=n_harmonics, norm=norm)
@@ -3598,3 +3595,28 @@ class TestNegligibleFirstHarmonic:
         for factor in (1e-8, 1e8):
             out = efa.fit_transform([X * factor])
             assert_array_almost_equal(out[:, harmonics], ref[:, harmonics], decimal=12)
+
+
+class TestInverseTransformInputType:
+    """as_frame sets the type of the output, not of the input."""
+
+    @pytest.mark.parametrize(
+        "as_dataframe, as_frame", [(False, True), (True, False), (True, True)]
+    )
+    def test_the_input_is_read_by_position(self, as_dataframe, as_frame):
+        t = np.linspace(0, 2 * np.pi, 100, endpoint=False)
+        X = [
+            np.c_[3 * np.cos(t) + 0.3 * np.cos(2 * t), np.sin(t)],
+            np.c_[2 * np.cos(t), np.sin(t) + 0.2 * np.sin(2 * t)],
+        ]
+        efa = EllipticFourierAnalysis(n_harmonics=5)
+        coef = efa.fit_transform(X)
+        expected = efa.inverse_transform(coef)
+
+        # Labels in the reverse order of the rows: reading by label would swap them.
+        X_in = pd.DataFrame(coef, index=[1, 0]) if as_dataframe else coef
+        out = efa.inverse_transform(X_in, as_frame=as_frame)
+        if as_frame:
+            assert isinstance(out, pd.DataFrame)
+            out = out.to_numpy().reshape(expected.shape)
+        assert_array_almost_equal(out, expected)
