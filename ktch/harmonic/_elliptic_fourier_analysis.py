@@ -37,6 +37,7 @@ from ._registration import (
     REFLECT_NOT_IMPLEMENTED,
     SampleRecord,
     call_for_sample,
+    check_coefficients,
     choose_candidate,
     even_node_count,
     first_order_polar_frame,
@@ -699,8 +700,9 @@ class EllipticFourierAnalysis(
               - 2D: ``4*(n_harmonics+1)`` or ``4*(n_harmonics+1)+2`` (psi, scale).
               - 3D: ``6*(n_harmonics+1)`` or ``6*(n_harmonics+1)+5``
                 (alpha, beta, gamma, phi, scale).
+              - Other ``n_dim``: ``2*n_dim*(n_harmonics+1)``.
 
-            Orientation/scale columns, if present, are ignored for reconstruction.
+            The orientation and scale columns, if present, are ignored.
             A DataFrame is read by position, whatever its index.
         t_num : int, default = 100
             Number of coordinate values.
@@ -712,8 +714,16 @@ class EllipticFourierAnalysis(
         X_coords : array-like of shape (n_samples, t_num, n_dim) or pd.DataFrame
             Coordinate values reconstructed from the elliptic Fourier coefficients.
 
+        Raises
+        ------
+        ValueError
+            If ``X_transformed`` is not 2-D, if its width is not one of those
+            above, or if its coefficients are not all finite.
         """
-        coefs = np.asarray(X_transformed, dtype=float)
+        n_coef = 2 * self.n_dim * (self.n_harmonics + 1)
+        coefs = check_coefficients(
+            X_transformed, n_coef=n_coef, n_extras={2: 2, 3: 5}.get(self.n_dim, 0)
+        )
         X_list = [self._inverse_transform_single(coef, t_num=t_num) for coef in coefs]
 
         if not as_frame:
@@ -1111,29 +1121,12 @@ class EllipticFourierAnalysis(
         An, Bn, Cn, Dn = _register(theta, psi)
         return An, Bn, Cn, Dn, psi, scale, choice
 
-    def _inverse_transform_single(self, X_transformed, t_num=100):
-        coef_array = np.asarray(X_transformed, dtype=float)
+    def _inverse_transform_single(self, coef, t_num=100):
         n_axes = 2 * self.n_dim
-        n_extras = {2: 2, 3: 5}.get(self.n_dim, 0)
-        expected_base = n_axes * (self.n_harmonics + 1)
-
-        if coef_array.shape[0] == expected_base:
-            coef_core = coef_array
-        elif n_extras and coef_array.shape[0] == expected_base + n_extras:
-            coef_core = coef_array[:expected_base]
-        else:
-            allowed = (
-                f"{expected_base} or {expected_base + n_extras}"
-                if n_extras
-                else f"{expected_base}"
-            )
-            raise ValueError(
-                f"Expected {allowed} coefficients, got {coef_array.shape[0]}."
-            )
 
         # Reshape to (n_axes, n_harmonics+1).
         # Axes are ordered [cos0, sin0, cos1, sin1, ...] per coordinate.
-        axes = coef_core.reshape([n_axes, -1])
+        axes = coef.reshape([n_axes, -1])
 
         # Offsets sit at index 0 of the cos rows.
         offsets = axes[::2, 0]

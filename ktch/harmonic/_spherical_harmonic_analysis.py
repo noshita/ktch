@@ -38,6 +38,7 @@ from ._registration import (
     SampleRecord,
     _BaseHarmonicRegistration,
     call_for_sample,
+    check_coefficients,
     choose_candidate,
     dominant_signs,
     even_node_count,
@@ -544,7 +545,7 @@ class SphericalHarmonicAnalysis(
 
         Parameters
         ----------
-        X_transformed : array-like of shape (n_samples, 3 * (l_max + 1)**2)
+        X_transformed : array-like of shape (n_samples, n_dim * (n_harmonics + 1)**2)
             Flat SPHARM coefficient vectors as returned by
             :meth:`transform`.  Layout is axis-major:
             ``[cx_0_0, cx_1_-1, ..., cy_0_0, ..., cz_0_0, ...]``.
@@ -569,7 +570,10 @@ class SphericalHarmonicAnalysis(
         Raises
         ------
         ValueError
-            If ``l_max`` is negative or greater than ``self.n_harmonics``.
+            If ``l_max`` is negative or greater than ``self.n_harmonics``, or
+            if ``X_transformed`` is not 2-D, does not have
+            ``n_dim * (n_harmonics + 1) ** 2`` columns, or has coefficients
+            that are not all finite.
         """
         if theta_range is None:
             theta_range = np.linspace(0, np.pi, 90)
@@ -586,7 +590,10 @@ class SphericalHarmonicAnalysis(
 
         n_per_lm_full = (self.n_harmonics + 1) ** 2
         n_per_lm = (l_max + 1) ** 2
-        n_samples = len(X_transformed)
+        coef = check_coefficients(
+            X_transformed, n_coef=self.n_dim * n_per_lm_full, flatten_3d=True
+        )
+        n_samples = len(coef)
         n_theta = len(theta_range)
         n_phi = len(phi_range)
 
@@ -597,9 +604,7 @@ class SphericalHarmonicAnalysis(
 
         # Axis-major layout: (n_samples, n_dim, n_per_lm_full)
         # -> take the leading n_per_lm columns of each axis block.
-        coef = np.asarray(X_transformed, dtype=float).reshape(
-            n_samples, self.n_dim, n_per_lm_full
-        )[:, :, :n_per_lm]
+        coef = coef.reshape(n_samples, self.n_dim, n_per_lm_full)[:, :, :n_per_lm]
         coords = coef.reshape(n_samples * self.n_dim, n_per_lm) @ basis.T
         X_coords = coords.reshape(n_samples, self.n_dim, n_theta, n_phi)
 

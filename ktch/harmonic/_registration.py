@@ -191,6 +191,58 @@ def infer_l_max(n_features, n_dim):
     return l_max
 
 
+def check_coefficients(X, *, n_coef, n_extras=0, flatten_3d=False):
+    """The coefficients an ``inverse_transform`` reconstructs from.
+
+    Every harmonic ``inverse_transform`` reads its input here, so that each
+    raises the same messages. A DataFrame is read by position.
+
+    Parameters
+    ----------
+    X : array-like of shape (n_samples, n_features)
+        The input of ``inverse_transform``.
+    n_coef : int
+        Number of coefficient columns.
+    n_extras : int, default=0
+        Number of columns that may follow the coefficients. They are dropped
+        without being checked.
+    flatten_3d : bool, default=False
+        Whether a 3-D array ``(n_samples, n_dim, n_coeffs)`` is read as flat.
+
+    Returns
+    -------
+    ndarray of shape (n_samples, n_coef)
+
+    Raises
+    ------
+    ValueError
+        If ``X`` is not 2-D, if its width is neither ``n_coef`` nor
+        ``n_coef + n_extras``, or if its coefficients are not all finite.
+    """
+    X = np.asarray(X, dtype=float)
+    if flatten_3d and X.ndim == 3:
+        X = X.reshape(len(X), -1)
+    if X.ndim != 2:
+        hint = " For one sample, pass X.reshape(1, -1)." if X.ndim == 1 else ""
+        raise ValueError(
+            "X_transformed must be 2-D (n_samples, n_features); "
+            f"got shape {X.shape}.{hint}"
+        )
+    if X.shape[1] not in (n_coef, n_coef + n_extras):
+        expected = f"{n_coef} or {n_coef + n_extras}" if n_extras else f"{n_coef}"
+        raise ValueError(
+            f"X_transformed has {X.shape[1]} columns; expected {expected}."
+        )
+    coef = X[:, :n_coef]
+    finite = np.isfinite(coef).all(axis=1)
+    if not finite.all():
+        raise ValueError(
+            "X_transformed has coefficients that are not finite in samples "
+            f"{np.flatnonzero(~finite).tolist()}."
+        )
+    return coef
+
+
 REFLECT_NOT_IMPLEMENTED = (
     "reflect=True is not implemented: registration keeps the orientation (a "
     "proper codomain rotation) in every method. To compare mirror images, "

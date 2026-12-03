@@ -164,7 +164,7 @@ X_transform
 Reconstruct 3D surface shapes from SPHARM coefficients.
 
 ```{code-cell} ipython3
-X_coords = spharm_analysis.inverse_transform(X_transform.reshape(1, 3, -1))
+X_coords = spharm_analysis.inverse_transform(X_transform)
 ```
 
 ```{code-cell} ipython3

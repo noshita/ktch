@@ -37,6 +37,7 @@ from ._registration import (
     _SIGN_TOL,
     SampleRecord,
     call_for_sample,
+    check_coefficients,
     choose_candidate,
     even_node_count,
     first_order_polar_frame,
@@ -730,7 +731,10 @@ class DiskHarmonicAnalysis(
         Raises
         ------
         ValueError
-            If ``n_max`` is negative or greater than ``self.n_harmonics``.
+            If ``n_max`` is negative or greater than ``self.n_harmonics``, or
+            if ``X_transformed`` is not 2-D, does not have
+            ``n_dim * (n_harmonics + 1) ** 2`` columns, or has coefficients
+            that are not all finite.
         """
         if r_range is None:
             r_range = np.linspace(0, 1, 100)
@@ -747,7 +751,10 @@ class DiskHarmonicAnalysis(
 
         n_full = (self.n_harmonics + 1) ** 2
         n_coeffs = (n_max + 1) ** 2
-        n_samples = len(X_transformed)
+        coef = check_coefficients(
+            X_transformed, n_coef=self.n_dim * n_full, flatten_3d=True
+        )
+        n_samples = len(coef)
         n_r = len(r_range)
         n_theta = len(theta_range)
 
@@ -756,9 +763,7 @@ class DiskHarmonicAnalysis(
         r_grid, theta_grid = np.meshgrid(r_range, theta_range)
         basis = _disk_harm_basis_matrix(n_max, r_grid.ravel(), theta_grid.ravel())
 
-        coef = np.asarray(X_transformed, dtype=float).reshape(
-            n_samples, self.n_dim, n_full
-        )[:, :, :n_coeffs]
+        coef = coef.reshape(n_samples, self.n_dim, n_full)[:, :, :n_coeffs]
         coords = coef.reshape(n_samples * self.n_dim, n_coeffs) @ basis.T
         X_coords = coords.reshape(n_samples, self.n_dim, n_theta, n_r)
 
