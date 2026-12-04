@@ -118,7 +118,7 @@ class TestRotateParameterSphere:
 
     @pytest.mark.parametrize("beta", [0.0, 5e-8, 0.7, np.pi - 5e-8, np.pi])
     def test_degree1_rotates_by_the_matrix_near_gimbal_lock(self, beta):
-        # p -> R p re-indexes the parameter sphere, so the degree-1 columns
+        # p -> R p re-indexes the parameter sphere, and the degree-1 columns
         # (real S_1^1, S_1^-1, S_1^0 are x, y, z) become R @ C. Within 1e-7 of
         # beta = 0 or pi, scipy's as_euler drops the third angle; the rotation
         # must stay exact there too.
@@ -1618,7 +1618,7 @@ class TestAlignParameterFalse:
 
     def test_registered_degree1_block_is_symmetric_positive_definite(self):
         # The codomain is turned by the polar factor of the unnormalized
-        # degree-1 block, so the registered block is its symmetric factor.
+        # degree-1 block. The registered block is therefore its symmetric factor.
         raw = self._unaligned(4, seed=8)
         out = SphericalHarmonicRegistration(
             method="first_order", scale=False, align_parameter=False

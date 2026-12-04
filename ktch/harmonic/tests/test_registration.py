@@ -63,7 +63,7 @@ class TestMomentFrame:
         assert np.linalg.det(Q) == pytest.approx(1.0, abs=1e-10)
 
     def test_a_mirror_image_stays_a_mirror_image(self):
-        # The rotation is proper, so a shape and its mirror image do not
+        # The rotation is proper: a shape and its mirror image do not
         # register to the same coefficients.
         rng = np.random.default_rng(2)
         mat = rng.standard_normal((3, 8))  # (n_dim=3, n_modes); col 0 = constant

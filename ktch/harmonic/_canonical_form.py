@@ -138,7 +138,7 @@ def canonical_form_report(estimator, coeffs, *, form="auto", tol=1e-10, atol=0.0
     columns and :math:`S = (M^\top M)^{1/2}` symmetric positive definite. A
     codomain rotation :math:`O` acts as :math:`Q \to O Q` and leaves
     :math:`S`; a parameter operation acts on degree 1 as :math:`M \to M A`
-    with :math:`A` orthogonal, so :math:`Q \to Q A` and
+    with :math:`A` orthogonal, which gives :math:`Q \to Q A` and
     :math:`S \to A^\top S A`. Let :math:`E` be the first :math:`c` columns of
     the identity. A coupled operation applies one rotation to both domains so
     that :math:`Q = E` is kept (for SPHARM, ``domain="coupled"`` of
@@ -443,7 +443,7 @@ def _population(q, s, e, tol, q_floor, s_floor):
     if len(q) == 0:
         return Bunch(status="empty", side=None, d_u=np.nan, rotation=None)
     # The mean frame weights each specimen by the inverse square of its
-    # tolerance, so that one thin specimen does not move it.
+    # tolerance: one thin specimen then does not move it.
     allowed = tol + q_floor
     w = 1.0 / allowed**2 if allowed.min() > 0 else np.ones(len(q))
     w = w / w.sum()

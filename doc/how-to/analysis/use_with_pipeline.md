@@ -90,7 +90,7 @@ outlines = [
     np.column_stack([0.9 * np.cos(theta), 1.0 * np.sin(theta)]),
 ]
 # t = 0 falls on the last point of an outline whose last point does not
-# repeat the first, so t takes values in (0, T].
+# repeat the first. t then takes values in (0, T].
 t = [np.linspace(0, 2 * np.pi, 65)[1:]] * 3
 
 with sklearn.config_context(enable_metadata_routing=True):

@@ -362,7 +362,7 @@ class TestTolerances:
     @pytest.mark.parametrize("ratio", [5e-2, 5e-4, 5e-6])
     def test_atol_reads_rounded_coefficients(self, ratio):
         # A common codomain rotation of canonical samples rounded to six
-        # decimals: atol is the rounding, so the rotation is read through it.
+        # decimals. atol is the rounding, and the rotation is read through it.
         dha, coeffs = _thin_disks([ratio] * 8, seed=5)
         turn = Rotation.from_rotvec([0.3, -0.5, 0.4]).as_matrix()
         mats = np.einsum("ij,njk->nik", turn, coeffs.reshape(8, 3, -1))
@@ -418,8 +418,8 @@ class TestTolerances:
 
     def test_a_common_shift_of_both_directions_is_not_uniform(self):
         # Folding a clockwise specimen by diag(1, -1) inverts a parameter
-        # operation, so a common start-point shift reads as not uniform; a
-        # common codomain rotation still reads as uniform.
+        # operation. A common start-point shift therefore reads as not
+        # uniform; a common codomain rotation still reads as uniform.
         efa = EllipticFourierAnalysis(n_harmonics=6, align_parameter=False)
         X = [
             np.asarray(x, dtype=float) for x in load_outline_mosquito_wings().coords[:4]
@@ -433,7 +433,7 @@ class TestTolerances:
         turned = config.codomain(
             coeffs, np.broadcast_to(rotation_matrix_2d(0.7), (4, 2, 2))
         )
-        # (side "neither": align_parameter=False output is coupled, so S is
+        # (side "neither": align_parameter=False output is coupled, and S is
         # not diagonal on either side.)
         assert canonical_form_report(efa, turned).population.status == "uniform"
 

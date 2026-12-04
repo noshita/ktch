@@ -913,7 +913,7 @@ class TestDHARegistration:
         # (-pi/2, pi/2]. Rotating the disk by alpha moves it to theta0 + alpha;
         # outside (-pi/2, pi/2] the other end is kept, and the result is
         # h2 . R(x) instead of R(x). The direction of the major axis is not
-        # fixed by degree 1, so this is the exact expectation, not a defect.
+        # fixed by degree 1: this is the exact expectation, not a defect.
         n_max = 3
         vertices, r_theta, _ = _generate_synthetic_surface(n_max, 600, n_dim=2, seed=17)
         dha = DiskHarmonicAnalysis(
@@ -1228,8 +1228,8 @@ class TestDHAImageDistance:
     def _mesh(cls, n_rings):
         """Rings r = k / n with 6k + 1 nodes, ring k turned by k golden angles.
 
-        Only the identity maps the vertex set to itself, so no disk operation
-        gives exactly zero.
+        Only the identity maps the vertex set to itself: no other disk
+        operation gives exactly zero.
         """
         r, theta = [0.0], [0.0]
         for k in range(1, n_rings + 1):

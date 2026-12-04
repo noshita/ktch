@@ -746,7 +746,7 @@ class TestNormalize3d:
         """t -> -t gives the output turned by h_rev, not the same output.
 
         Reversing the running direction negates the sine coefficients. The 3D
-        registration keeps the direction, so the two outputs differ by h_rev:
+        registration keeps the direction, and the two outputs differ by h_rev:
         t -> -t with a half turn about the major axis (y and z negated).
         """
         n_harmonics = 6
@@ -2396,7 +2396,7 @@ class TestCoplanar3dNormalization:
         """The frame applied to the coefficients is orthogonal however thin.
 
         Its second column is a difference of vectors of length a that leaves
-        length b, so without orthogonalisation it carries an error of about
+        length b. Without orthogonalisation it carries an error of about
         eps * a / b (1e-4 at b / a = 1e-12).
         """
         rng = np.random.default_rng(5)
@@ -2446,7 +2446,7 @@ class TestCoplanar3dNormalization:
         """A segment-like first harmonic is registered with its major axis on x.
 
         An open curve traced there and back has sine coefficients 0 up to
-        rounding, so its first harmonic is a segment. Its frame was rebuilt
+        rounding, and its first harmonic is a segment. Its frame was rebuilt
         from the Euler angles of a frame with zero second and third columns,
         which put the major axis elsewhere.
         """
@@ -2791,8 +2791,8 @@ class TestAlignParameterFalse:
 
     @staticmethod
     def _wing():
-        # Closed (the first point repeated), so that reversing the points and
-        # rolling them trace the same polygon exactly.
+        # Closed (the first point repeated): reversing the points and rolling
+        # them then trace the same polygon exactly.
         X = np.asarray(_load_wings_as_list(n_specimens=1)[0], dtype=float)
         return np.vstack([X, X[:1]])
 

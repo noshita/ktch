@@ -1437,7 +1437,7 @@ def _coord_names(n_dim: int) -> list[str]:
 def _check_t(X_list, t_list):
     """Validate per-sample ``t`` before the samples are dispatched.
 
-    ``t[k]`` is the position of ``X[k]`` and ``t[-1]`` the period, so ``t``
+    ``t[k]`` is the position of ``X[k]`` and ``t[-1]`` the period: ``t``
     must be finite and non-decreasing. On an outline whose last point does not
     repeat the first, ``t = 0`` falls on the last point and ``t`` takes values
     in ``(0, T]``; on one whose last point repeats the first, ``t = 0`` falls
@@ -1560,7 +1560,7 @@ def orient_counterclockwise(X):
     point kept first; ``np.flip`` would move that point to the end and shift a
     homologous start point. A counterclockwise outline, or one with zero signed
     area, is returned unchanged. An outline whose last point repeats the first
-    is reversed as a whole, so it stays closed.
+    is reversed as a whole and stays closed.
 
     The signed area is the sum over the harmonics of
     ``pi * n * (a_n d_n - b_n c_n)``; the direction EFA's registration reads
@@ -1670,8 +1670,8 @@ def _compute_ellipse_geometry_3d(
 def _zero_area_message(ratio):
     return (
         f"Degenerate first-order ellipse (semi-axis ratio {ratio:.2e} <= "
-        f"{_DEGREE1_RATIO_TOL:.0e}): its area is zero, so "
-        "scale_method='ellipse_area' cannot scale it. Use "
+        f"{_DEGREE1_RATIO_TOL:.0e}): its area is zero. "
+        "scale_method='ellipse_area' cannot scale it; use "
         "scale_method='semi_major_axis'."
     )
 
@@ -1679,8 +1679,8 @@ def _zero_area_message(ratio):
 def _is_segment(a, b):
     """Whether a first-order ellipse with semi-axes ``a >= b`` is a segment.
 
-    Relative to the ellipse's size, so that the reading does not depend on
-    the units of the coordinates.
+    Relative to the ellipse's size: the reading does not depend on the units
+    of the coordinates.
     """
     return b <= _DEGREE1_RATIO_TOL * a
 
@@ -1699,9 +1699,9 @@ def _ellipse_frame_3d(
     b sin(phi), 0]^T`` and ``[xs, ys, zs]^T = Omega @ [-a sin(phi), b cos(phi),
     0]^T``. ``Omega`` is built from the coefficients directly, its second
     column made orthogonal to the first: both are differences of vectors of
-    length ``a``, so for a thin ellipse the second carries a rounding error
-    of about ``eps * a / b`` that would otherwise leave ``Omega`` short of a
-    rotation. A segment (:func:`_is_segment`) has no second axis: its frame
+    length ``a``. For a thin ellipse the second therefore carries a rounding
+    error of about ``eps * a / b``, which would otherwise leave ``Omega``
+    short of a rotation. A segment (:func:`_is_segment`) has no second axis: its frame
     completes the major axis with the coordinate axis least aligned with it,
     a convention, since the first harmonic does not determine the turn about
     the major axis. For a degenerate ellipse (``a < _DEGENERACY_TOL``)
@@ -1744,7 +1744,7 @@ def _ellipse_frame_3d(
     coef_s = np.array([xs, ys, zs])
 
     # The semi-minor axis from |c x s| = a b. The expanded quadratic form b2
-    # above is a difference of terms of size a**2, so its square root has a
+    # above is a difference of terms of size a**2: its square root has a
     # relative error eps / (b / a)**2 for a thin ellipse; this one has
     # eps / (b / a). b2 is still used to order the axes.
     b = float(np.linalg.norm(np.cross(coef_c, coef_s))) / a
@@ -1778,9 +1778,9 @@ def _ellipse_euler_zxz(frame: np.ndarray) -> tuple[float, float, float]:
     """ZXZ Euler angles ``(alpha, beta, gamma)`` of an ellipse's orientation matrix.
 
     ``beta = arctan2(hypot(Omega31, Omega32), Omega33)`` keeps full precision
-    near 0 and pi, where ``arccos(Omega33)`` loses it; for a curve with exactly
-    constant z the four z entries are exactly 0, so ``beta`` is exactly 0 or pi
-    and the gimbal-lock branch recovers the in-plane angle.
+    near 0 and pi, where ``arccos(Omega33)`` loses it. For a curve with exactly
+    constant z the four z entries are exactly 0. ``beta`` is then exactly 0 or
+    pi, and the gimbal-lock branch recovers the in-plane angle.
     """
     (o11, o12, o13), (o21, o22, o23), (o31, o32, o33) = frame
     beta = float(np.arctan2(np.hypot(o31, o32), o33))

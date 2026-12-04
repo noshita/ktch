@@ -121,8 +121,8 @@ _VALID_REGISTRATIONS = {None, "first_order", "moment"} | _RESERVED_REGISTRATIONS
 def call_for_sample(index, func, *args):
     """Call ``func(*args)`` for the sample at ``index``.
 
-    A ``ValueError`` is raised again with the index in front, so that a call
-    over many samples says which one it stopped on.
+    A ``ValueError`` is raised again with the index in front: a call over
+    many samples then says which one it stopped on.
     """
     try:
         return func(*args)
@@ -134,9 +134,9 @@ def negligible_size(nonconstant):
     """The size at or below which a first-order block is read as zero.
 
     It is ``_DEGREE1_RATIO_TOL`` times the Frobenius norm of the shape's
-    non-constant coefficients: relative to the shape, so that the reading
-    does not depend on the units, and zero, so that nothing is negligible,
-    only for a shape whose coefficients are all zero.
+    non-constant coefficients. Being relative to the shape, the reading does
+    not depend on the units. The size is zero, which makes nothing
+    negligible, only for a shape whose coefficients are all zero.
 
     Parameters
     ----------
@@ -194,8 +194,8 @@ def infer_l_max(n_features, n_dim):
 def check_coefficients(X, *, n_coef, n_extras=0, flatten_3d=False):
     """The coefficients an ``inverse_transform`` reconstructs from.
 
-    Every harmonic ``inverse_transform`` reads its input here, so that each
-    raises the same messages. A DataFrame is read by position.
+    Every harmonic ``inverse_transform`` reads its input here, and all of
+    them raise the same messages. A DataFrame is read by position.
 
     Parameters
     ----------
@@ -1174,7 +1174,7 @@ class SampleRecord:
     """What registration records about one sample besides its coefficients.
 
     The per-sample kernels run in parallel and return this record next to the
-    coefficients, so that ``transform`` can report on the whole call.
+    coefficients. ``transform`` reads the records to report on the whole call.
 
     Attributes
     ----------
@@ -1294,13 +1294,13 @@ def first_order_polar_frame(m1, *, size_tol, user=None, remedy=None):
 
     ``align_parameter=False`` keeps the parameterization of the input and
     rotates the codomain by the rotation nearest to the unnormalized
-    first-order block ``M1`` (its polar factor), so that the images of the
-    parameter axes go to the codomain axes of the same name as nearly as a
+    first-order block ``M1`` (its polar factor). The images of the parameter
+    axes then go to the codomain axes of the same name as nearly as a
     rotation allows:
 
     - 2D (``M1`` is 2 x 2): ``R = polar(M1 diag(1, s))^T`` with ``s`` the sign
       of ``det M1``. ``R M1`` is symmetric positive definite times
-      ``diag(1, s)``, so a clockwise input keeps its running direction.
+      ``diag(1, s)``: a clockwise input keeps its running direction.
     - 3D curve or disk (``M1`` is 3 x 2): with ``Q = polar(M1)``
       (orthonormal columns ``q1, q2``), ``R = [q1, q2, q1 x q2]^T``. The two
       columns go to the xy plane, and the first two rows of ``R M1`` are

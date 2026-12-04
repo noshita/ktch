@@ -972,8 +972,8 @@ def _first_order_register_coef(
                 raise ValueError(
                     f"Degenerate first-order ellipsoid (semi-axis ratio "
                     f"{sig[2] / sig[0]:.2e} <= {_DEGREE1_RATIO_TOL:.0e}): its "
-                    "volume is zero, so scale_method='ellipsoid_volume' cannot "
-                    "scale it. Use scale_method='semi_major_axis'."
+                    "volume is zero. scale_method='ellipsoid_volume' cannot "
+                    "scale it; use scale_method='semi_major_axis'."
                 )
             # The divisor must be a length, as semi_major_axis is; dividing by
             # a volume would leave a residual size dependence.
@@ -1377,7 +1377,7 @@ def rotate_spharm_coeffs(coeffs, rotation, *, domain, n_dim=3):
                 warnings.warn(
                     f"Per-sample rotations with domain={domain!r} send {n_split} "
                     "specimens that share the first_order frame to different "
-                    "frames, so their correspondence is no longer consistent "
+                    "frames. Their correspondence is then no longer consistent "
                     "across the sample. To move a specimen to another "
                     "first_order representative, use domain='coupled'; for a "
                     "convention applied to every specimen, pass one rotation.",
