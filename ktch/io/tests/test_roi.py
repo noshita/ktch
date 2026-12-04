@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from numpy.testing import assert_array_equal
 
-from ktch.io import RoiData, read_roi
+from ktch.io import RoiData, read_roi, write_roi
 
 DATA = Path(__file__).parent / "data"
 
@@ -299,3 +299,130 @@ class TestRoiData:
         assert df["name"].tolist() == ["cell", "cell"]
         assert df["position"].tolist() == [5, 5]
         assert repr(roi) == "RoiData(specimen_name='a', roi_type='polygon', n_coords=2)"
+
+
+class TestWriteRoi:
+    @pytest.mark.parametrize(
+        "roi_type",
+        ["polygon", "freehand", "traced", "polyline", "freeline", "angle", "point"],
+    )
+    def test_round_trip(self, tmp_path, roi_type):
+        coords = np.column_stack([SQUARE_X, SQUARE_Y])
+        path = tmp_path / "sample.roi"
+        write_roi(path, coords, roi_type=roi_type, names="cell", positions=4)
+        roi = read_roi(path)
+        assert roi.roi_type == roi_type
+        assert_array_equal(roi.coords, coords)
+        assert (roi.name, roi.position) == ("cell", 4)
+        assert not roi.subpixel
+
+    def test_the_bytes_follow_the_layout(self, tmp_path):
+        path = tmp_path / "sample.roi"
+        coords = np.column_stack([SQUARE_X, SQUARE_Y])
+        write_roi(path, coords, names="cell", positions=4)
+        expected = _roi_bytes(SQUARE_X, SQUARE_Y, version=228, name="cell", position=4)
+        assert path.read_bytes() == expected
+
+    def test_non_integer_coordinates_are_written_subpixel(self, tmp_path):
+        coords = np.array([[10.25, 20.5], [14.5, 20.0], [14.0, 25.75]])
+        path = tmp_path / "sample.roi"
+        write_roi(path, coords, roi_type="polyline")
+        roi = read_roi(path)
+        assert roi.subpixel
+        assert_array_equal(roi.coords, coords)
+
+    def test_coordinates_above_32767(self, tmp_path):
+        coords = np.array([[40000, 5], [40010, 5], [40010, 9]])
+        path = tmp_path / "sample.roi"
+        write_roi(path, coords)
+        assert_array_equal(read_roi(path).coords, coords)
+
+    def test_more_than_65535_points(self, tmp_path):
+        n = 70000
+        coords = np.column_stack([np.arange(n) % 300, np.arange(n) // 300])
+        path = tmp_path / "sample.roi"
+        write_roi(path, coords, roi_type="point")
+        assert_array_equal(read_roi(path).coords, coords)
+
+    def test_a_roi_set(self, tmp_path):
+        path = tmp_path / "RoiSet.zip"
+        write_roi(
+            path,
+            [np.column_stack([SQUARE_X, SQUARE_Y]), np.array([[1, 2], [3, 4]])],
+            roi_type=["traced", "point"],
+            specimen_names=["1-1", "2-1"],
+            names="1",
+            positions=[1, 2],
+        )
+        rois = read_roi(path)
+        assert [r.specimen_name for r in rois] == ["1-1", "2-1"]
+        assert [r.roi_type for r in rois] == ["traced", "point"]
+        assert [r.name for r in rois] == ["1", "1"]
+        assert [r.position for r in rois] == [1, 2]
+
+    def test_default_entry_names(self, tmp_path):
+        path = tmp_path / "RoiSet.zip"
+        write_roi(path, np.zeros((3, 4, 2)) + np.arange(4)[:, None])
+        assert [r.specimen_name for r in read_roi(path)] == ["0", "1", "2"]
+
+    def test_roidata_round_trip(self, tmp_path):
+        roi = RoiData(
+            "sample",
+            [[1, 2], [3, 4], [5, 7]],
+            roi_type="freeline",
+            name="curve",
+            position=3,
+            channel=1,
+            slice=2,
+            frame=5,
+            subpixel=True,
+            spline_fit=True,
+        )
+        path = tmp_path / "sample.roi"
+        write_roi(path, roi)
+        back = read_roi(path)
+        for field in ("roi_type", "name", "position", "channel", "slice", "frame"):
+            assert getattr(back, field) == getattr(roi, field)
+        assert back.subpixel and back.spline_fit
+        assert_array_equal(back.coords, roi.coords)
+
+    def test_the_cellphe_set_round_trip(self, tmp_path):
+        rois = read_roi(DATA / "cellphe_rois.zip")
+        path = tmp_path / "RoiSet.zip"
+        write_roi(path, rois)
+        for roi, back in zip(rois, read_roi(path)):
+            assert (back.specimen_name, back.name, back.position) == (
+                roi.specimen_name,
+                roi.name,
+                roi.position,
+            )
+            assert back.roi_type == roi.roi_type
+            assert_array_equal(back.coords, roi.coords)
+
+    @pytest.mark.parametrize(
+        "filename, coords, kwargs, match",
+        [
+            ("a.txt", np.zeros((3, 2)), {}, "not an ImageJ ROI file"),
+            ("a.roi", np.zeros((2, 3, 2)), {}, "write 2 ROIs to a .zip"),
+            (
+                "a.zip",
+                np.zeros((2, 3, 2)),
+                {"specimen_names": ["x", "x"]},
+                r"must be unique: \['x'\]",
+            ),
+            ("a.zip", np.zeros((2, 3, 2)), {"names": ["x"]}, "Length of names"),
+            ("a.zip", np.zeros((2, 3, 2)), {"specimen_names": "x"}, "specimen_names"),
+            ("a.roi", np.zeros((0, 2)), {}, "has no coordinates"),
+            ("a.roi", np.zeros((65536, 2)), {}, "at most 65535"),
+            ("a.roi", np.array([[0, 0], [70000, 0]]), {}, "outside the range"),
+            ("a.roi", np.array([[-6000, 0], [0, 0]]), {}, "outside the range"),
+        ],
+    )
+    def test_invalid_input(self, tmp_path, filename, coords, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            write_roi(tmp_path / filename, coords, **kwargs)
+
+    def test_roidata_with_other_arguments(self, tmp_path):
+        roi = RoiData("a", np.zeros((3, 2)))
+        with pytest.raises(ValueError, match="carries its own type"):
+            write_roi(tmp_path / "a.roi", roi, names="b")

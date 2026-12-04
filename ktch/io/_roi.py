@@ -61,10 +61,18 @@ _SUBTYPE_NAMES = {
     5: "rotated rectangle",
 }
 
+_TYPE_CODES = {name: code for code, name in _TYPE_NAMES.items()}
+
 _SPLINE_FIT = 1
 _SUB_PIXEL_RESOLUTION = 128
 # Sub-pixel coordinates are stored from this version on.
 _SUB_PIXEL_VERSION = 222
+# The version write_roi writes: every field it fills exists from it on.
+_WRITE_VERSION = 228
+# The range of a 16-bit coordinate that ImageJ reads back unchanged.
+_SHORT_RANGE = (-5000, 60535)
+# The largest count stored in 16 bits; only point ROIs store a larger one.
+_MAX_COUNT = 65535
 
 
 @dataclass(repr=False)
@@ -238,6 +246,217 @@ def read_roi(file_path, as_frame=False):
     if len(rois) == 1:
         return rois[0]
     return rois
+
+
+def write_roi(
+    file_path,
+    coords,
+    roi_type="polygon",
+    specimen_names=None,
+    names=None,
+    positions=None,
+):
+    """Write an ImageJ ROI file (.roi) or ROI set (.zip).
+
+    Writes the ROI types that store a list of coordinates, in the format
+    ImageJ and Fiji read. Coordinates that are all integers are stored as
+    integers; otherwise ImageJ's sub-pixel coordinates are written too.
+
+    Parameters
+    ----------
+    file_path : str or pathlib.Path
+        A ``.roi`` path for one ROI, or a ``.zip`` path for a ROI set.
+    coords : array-like, list of array-like, RoiData or list of RoiData
+        The coordinates of each ROI, in pixels with y downward (see
+        :class:`RoiData`). A 2-D array of shape ``(n_coords, 2)`` is one ROI;
+        a 3-D array or a list holds one per ROI. A :class:`RoiData`, such as
+        :func:`read_roi` returns, carries its own type, names, stack position
+        and flags; the other arguments must then be left out.
+    roi_type : str or list of str, default="polygon"
+        ``"polygon"``, ``"freehand"`` or ``"traced"`` for a closed outline,
+        ``"polyline"`` or ``"freeline"`` for an open curve, ``"angle"`` or
+        ``"point"``. One value applies to every ROI.
+    specimen_names : str or list of str, optional
+        The names of the entries of a ROI set, without ``.roi``. They must
+        be unique. Defaults to ``"0"``, ``"1"``, ... A ``.roi`` file takes
+        its name from ``file_path``.
+    names : str or list of str, optional
+        The names stored in the ROIs.
+    positions : int or list of int, optional
+        The positions in an image stack (1-based).
+
+    Raises
+    ------
+    ValueError
+        If ``file_path`` is not a ``.roi`` or ``.zip`` path, if a ``.roi``
+        path is given several ROIs, if the lengths of the arguments do not
+        match, if entry names repeat, if a ROI has no coordinates, if a ROI
+        other than a point ROI has more than 65535 coordinates, or if a
+        coordinate lies outside the range ImageJ stores (-5000 to 60535).
+
+    See Also
+    --------
+    read_roi : Read an ImageJ ROI file or ROI set.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from ktch.io import write_roi
+    >>> square = np.array([[10, 20], [14, 20], [14, 25], [10, 25]])
+    >>> write_roi("square.roi", square, names="square")  # doctest: +SKIP
+    """
+    path = Path(file_path)
+    suffix = path.suffix.lower()
+    if suffix not in (".roi", ".zip"):
+        raise ValueError(f"{path} is not an ImageJ ROI file (.roi) or ROI set (.zip).")
+
+    rois = _rois_to_write(coords, roi_type, specimen_names, names, positions)
+    if suffix == ".roi":
+        if len(rois) != 1:
+            raise ValueError(
+                f"{path} is a single ROI file; write {len(rois)} ROIs to a .zip."
+            )
+        path.write_bytes(_encode(rois[0]))
+        return
+
+    entry_names = [roi.specimen_name for roi in rois]
+    if len(set(entry_names)) != len(entry_names):
+        repeated = sorted({n for n in entry_names if entry_names.count(n) > 1})
+        raise ValueError(f"The entry names of a ROI set must be unique: {repeated}")
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for roi in rois:
+            zf.writestr(f"{roi.specimen_name}.roi", _encode(roi))
+
+
+def _rois_to_write(coords, roi_type, specimen_names, names, positions):
+    """The :class:`RoiData` that ``write_roi`` writes."""
+    if isinstance(coords, RoiData) or (
+        isinstance(coords, list) and coords and isinstance(coords[0], RoiData)
+    ):
+        if not (
+            roi_type == "polygon"
+            and specimen_names is None
+            and names is None
+            and positions is None
+        ):
+            raise ValueError(
+                "RoiData carries its own type, names and position; leave out "
+                "roi_type, specimen_names, names and positions."
+            )
+        return [coords] if isinstance(coords, RoiData) else list(coords)
+
+    if isinstance(coords, np.ndarray) and coords.ndim == 2:
+        coords_list = [coords]
+    elif isinstance(coords, np.ndarray) and coords.ndim == 3:
+        coords_list = list(coords)
+    elif isinstance(coords, (list, tuple)):
+        coords_list = list(coords)
+    else:
+        raise ValueError(
+            "coords must be a 2-D or 3-D array, a list of 2-D arrays, a RoiData "
+            "or a list of RoiData."
+        )
+    n_rois = len(coords_list)
+
+    def per_roi(value, arg_name, default, broadcast=True):
+        if value is None:
+            return [default(i) for i in range(n_rois)]
+        if isinstance(value, (str, int, np.integer)):
+            # One entry name cannot serve several ROIs.
+            value = [value] * (n_rois if broadcast else 1)
+        else:
+            value = list(value)
+        if len(value) != n_rois:
+            raise ValueError(
+                f"Length of {arg_name} ({len(value)}) does not match the number "
+                f"of ROIs ({n_rois})."
+            )
+        return value
+
+    types = per_roi(roi_type, "roi_type", lambda i: "polygon")
+    entries = per_roi(specimen_names, "specimen_names", str, broadcast=False)
+    return [
+        RoiData(
+            specimen_name=str(entry),
+            coords=c,
+            roi_type=t,
+            name=name,
+            position=position,
+        )
+        for c, t, entry, name, position in zip(
+            coords_list,
+            types,
+            entries,
+            per_roi(names, "names", lambda i: None),
+            per_roi(positions, "positions", lambda i: None),
+        )
+    ]
+
+
+def _encode(roi):
+    """The bytes of a ``.roi`` file holding ``roi``."""
+    coords = roi.coords
+    n_coords = len(coords)
+    label = f"ROI {roi.specimen_name!r}"
+    if n_coords == 0:
+        raise ValueError(f"{label} has no coordinates.")
+    if n_coords > _MAX_COUNT and roi.roi_type != "point":
+        raise ValueError(
+            f"{label} has {n_coords} coordinates; ImageJ stores at most "
+            f"{_MAX_COUNT} for a {roi.roi_type} ROI."
+        )
+    subpixel = roi.subpixel or not np.array_equal(coords, np.round(coords))
+    lower = np.floor(coords.min(axis=0)).astype(int)
+    upper = np.ceil(coords.max(axis=0)).astype(int)
+    # The bounds and the coordinates relative to them are 16-bit values.
+    if (
+        lower.min() < _SHORT_RANGE[0]
+        or upper.max() > _SHORT_RANGE[1]
+        or (upper - lower).max() > _SHORT_RANGE[1]
+    ):
+        raise ValueError(
+            f"{label} has coordinates outside the range ImageJ stores "
+            f"({_SHORT_RANGE[0]} to {_SHORT_RANGE[1]})."
+        )
+    left, top = lower
+    right, bottom = upper
+
+    header = bytearray(_HEADER_SIZE)
+    header[0:4] = _MAGIC
+    struct.pack_into(">h", header, 4, _WRITE_VERSION)
+    header[6] = _TYPE_CODES[roi.roi_type]
+    # ImageJ reads 16-bit values above 32767 back unsigned.
+    struct.pack_into(
+        ">HHHH", header, 8, *(int(v) & 0xFFFF for v in (top, left, bottom, right))
+    )
+    if n_coords > _MAX_COUNT:
+        struct.pack_into(">i", header, 18, n_coords)
+    else:
+        struct.pack_into(">H", header, 16, n_coords)
+    options = (_SUB_PIXEL_RESOLUTION if subpixel else 0) | (
+        _SPLINE_FIT if roi.spline_fit else 0
+    )
+    struct.pack_into(">h", header, 50, options)
+    struct.pack_into(">i", header, 56, roi.position or 0)
+
+    relative = np.round(coords).astype(np.int64) - (left, top)
+    body = (relative.T & 0xFFFF).astype(">u2").tobytes()
+    if subpixel:
+        body += coords.T.astype(">f4").tobytes()
+
+    header2_offset = _HEADER_SIZE + len(body)
+    struct.pack_into(">i", header, 60, header2_offset)
+    header2 = bytearray(_HEADER2_SIZE)
+    struct.pack_into(
+        ">iii", header2, 4, roi.channel or 0, roi.slice or 0, roi.frame or 0
+    )
+    name = b""
+    if roi.name:
+        name = roi.name.encode("utf-16-be")
+        struct.pack_into(
+            ">ii", header2, 16, header2_offset + _HEADER2_SIZE, len(name) // 2
+        )
+    return bytes(header) + body + bytes(header2) + name
 
 
 def _short(values):

@@ -26,6 +26,7 @@
    io.read_spharmpdm_coef
    io.write_spharmpdm_coef
    io.read_roi
+   io.write_roi
 ```
 
 ## Data Containers
