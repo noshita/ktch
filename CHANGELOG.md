@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.12.0](https://github.com/noshita/ktch/compare/v0.11.1...v0.12.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **harmonic:** EllipticFourierAnalysis, DiskHarmonicAnalysis and SphericalHarmonicAnalysis raise ValueError in inverse_transform for coefficients that are not finite (nan or inf), where they returned nan coordinates. The message names the samples.
+* **harmonic:** EllipticFourierAnalysis with registration="first_order" (align_parameter True or False, 2D and 3D) now outputs 0 for the offsets (index 0 of each axis) instead of the position. registration=None keeps the position. inverse_transform reads the offsets as they are: registered coefficients that hold a position, such as those of earlier versions, are reconstructed at that position instead of at the origin. The return_transform columns hold no position; take it from the offsets of registration=None.
+* **harmonic:** SphericalHarmonicAnalysis and SphericalHarmonicRegistration with first_order and the default sign_method now take the sign pattern of the degree-1 axes that turns the parameter sphere least, as EllipticFourierAnalysis and DiskHarmonicAnalysis do, instead of the one that makes the third moment of the surface positive along each axis. A parameter sphere already aligned to the ellipsoid, as in SPHARM-PDM .coef files, is kept; a left-handed degree-1 block takes the reflection through the equator, the same for every such specimen. Every estimator with registration moment and the default sign_method now chooses the signs of the principal axes by the skewness of the shape along them (sign_method="shape"), with the moments taken over the arc length or the area, then by the pose. Outputs change by a sign per principal axis, or per coefficient for SPHARM first_order; pass sign_method for another rule. With the default, transform now warns for moment on shapes the rule leaves tied, such as exact ellipses and spheroids. The shape is integrated on a grid: SphericalHarmonicRegistration moment takes about 0.03 s per surface of degree 25 after a first call that builds its tables.
+* **harmonic:** transform now issues a SignAmbiguityWarning, once per call, when sign_method leaves samples tied or within 3 numerical floors of changing its choice. With the defaults this happens for EllipticFourierAnalysis and DiskHarmonicAnalysis first_order at an exact tie of the start point (an end of the minor axis); with an explicit sign_method, for exactly symmetric shapes. Code that runs with warnings as errors must expect it.
+* **harmonic:** SphericalHarmonicRegistration and SphericalHarmonicAnalysis with first_order and align_parameter=False now rotate the codomain by the polar factor of the unnormalized degree-1 block, instead of that of its normalized columns. Outputs change only where the degree-1 columns are not orthogonal; for SPHARM-PDM .coef files the change is of the order of the files' rounding. A flat first-order ellipsoid now raises ValueError, and the UserWarning on non-orthogonal degree-1 columns is no longer issued.
+* **harmonic:** EllipticFourierAnalysis first_order now reverses a clockwise 2D outline before returning its coefficients. Outputs change for clockwise 2D outlines, and for 3D curves and disks whose first order is a segment.
+* **harmonic:** reflect=True now raises NotImplementedError for moment in every family and for SPHARM first_order, which accepted it before. To compare mirror images, mirror one side before registration.
+* **harmonic:** EllipticFourierAnalysis.transform raises ValueError for a t that is not non-decreasing or not finite, where it returned coefficients.
+* **harmonic:** first_order registration of EllipticFourierAnalysis, DiskHarmonicAnalysis and the SPHARM classes raises ValueError for a sample whose first-order ellipse is a segment under scale_method="ellipse_area" (the default of DHA and of EFA in 3D) or whose first-order ellipsoid is flat under "ellipsoid_volume" (use "semi_major_axis"), and for a sample whose first harmonic is at most 1e-12 times the norm of its non-constant coefficients. DHA and SPHARM now register shapes smaller than 1e-12 in the units of the coordinates, which raised.
+
+### Features
+
+* ✨ declare support for Python 3.14 ([c57643f](https://github.com/noshita/ktch/commit/c57643fe5c4f8743948a42a95ea4567ddad50d7f))
+* **harmonic:** ✨ add canonical_form_report for registered coefficients ([074dab6](https://github.com/noshita/ktch/commit/074dab6092536a04c313e8892044e98f6fdd4876))
+* **harmonic:** ✨ add flip_distances to compare flip candidates ([a0b743f](https://github.com/noshita/ktch/commit/a0b743f7c418c2bd21916295bdc10ab76b3a2e1c))
+* **harmonic:** ✨ add reversal to choose whether first_order may reverse the parameterization ([5a14af1](https://github.com/noshita/ktch/commit/5a14af17bd41f1c30daccd94a1cdf3841aa6e6dd))
+* **harmonic:** ✨ add sign_method and flip to choose within the residual group ([7839750](https://github.com/noshita/ktch/commit/783975070b5510ed4cb2db76cbc549b3ebaa7fc2))
+* **harmonic:** ✨ add sign_method="shape" and sign_axes to choose by the skewness of the shape ([12d070b](https://github.com/noshita/ktch/commit/12d070b6749b8149333c101c49ff3e37b9d4e33e))
+* **harmonic:** ✨ check the parameter t passed to EllipticFourierAnalysis.transform ([2d9cf11](https://github.com/noshita/ktch/commit/2d9cf11b38f11567ba52884fe3bf705229725d30))
+* **harmonic:** ✨ warn when rotations move registered specimens apart ([7cdc22a](https://github.com/noshita/ktch/commit/7cdc22a1d5c836b71122d635e93340cd7f1186fd))
+* **harmonic:** ✨ warn when sign_method is unsure of its choice ([04e6700](https://github.com/noshita/ktch/commit/04e6700ef477e2bf10fdc0ef5f56d045ac99e99d))
+* **harmonic:** 💥 align the running direction of 2D outlines in EFA first_order ([c3ba71c](https://github.com/noshita/ktch/commit/c3ba71c195c64ef1e5826b691b1f12da9a7d3800))
+* **harmonic:** 💥 check the input of every harmonic inverse_transform ([482446c](https://github.com/noshita/ktch/commit/482446c9526e52ecbe6d40da2255877c5b7a98fa))
+* **harmonic:** 💥 implement align_parameter=False in EFA and DHA, and match it in SPHARM ([cbf220f](https://github.com/noshita/ktch/commit/cbf220f03ef5ae1e6379f029edb209de80293998))
+* **harmonic:** 💥 reserve reflect=True in every registration method ([ff7e8e2](https://github.com/noshita/ktch/commit/ff7e8e203ffe38f72aae96b2d136472416099f02))
+* **harmonic:** 💥 resolve sign_method="auto" to "parameter" for first_order and "shape" for moment ([1df779a](https://github.com/noshita/ktch/commit/1df779abd8a63c1d176264127d9819d56137cd06))
+* **harmonic:** 💥 set the EFA offsets to 0 in registered output ([667bcfd](https://github.com/noshita/ktch/commit/667bcfdfcc0bbeb87c6f1fc04f46e5e4ab13def1))
+* **io:** ✨ read ImageJ ROI files and ROI sets ([e869bd5](https://github.com/noshita/ktch/commit/e869bd50a2eaac060a8aa470925f68cbee2a599a))
+* **io:** ✨ write ImageJ ROI files and ROI sets ([deff646](https://github.com/noshita/ktch/commit/deff646bd2bf815aef35a932411f3bada1aa4423))
+
+
+### Bug Fixes
+
+* **deps:** 🐛 declare dependency floors that actually install and import ([beaf14b](https://github.com/noshita/ktch/commit/beaf14b3888a9559330e17a02c281766640a6d24))
+* **deps:** 🐛 lower the pandas floor to what Colab ships ([1447226](https://github.com/noshita/ktch/commit/14472265ff3263128df152ab79ad258ba8618185)), closes [#242](https://github.com/noshita/ktch/issues/242)
+* **deps:** 🐛 lower the plotly floor to what Colab ships ([724f7fe](https://github.com/noshita/ktch/commit/724f7fe1d8f0393874966c20dd2eded6871030ab))
+* **harmonic:** 🐛 keep 3D first-order rotations exact near gimbal lock ([a4f4386](https://github.com/noshita/ktch/commit/a4f43861cd8d7773fba3ca63f926e77761c85954))
+* **harmonic:** 🐛 raise on a degenerate first order, naming the sample ([a6f78e0](https://github.com/noshita/ktch/commit/a6f78e0885cd782a216cbd5c2838bdfbbf510e02))
+* **harmonic:** 🐛 read EFA inverse_transform input by position ([b7695f4](https://github.com/noshita/ktch/commit/b7695f4ae9525416ede43674aed1160b876ae45d))
+
+
+### Documentation
+
+* 📚 add a glossary and align the coiling terminology ([d6c84a3](https://github.com/noshita/ktch/commit/d6c84a31b88f4b945cee1fe0e535cdd146909080))
+* 📚 base the supported-versions policy on Colab runtimes ([37f9fd2](https://github.com/noshita/ktch/commit/37f9fd2b399ff1b4f0a27b661cbd6c8412b92070))
+* 📚 date the sitemap entries from each page's git history ([68a95f4](https://github.com/noshita/ktch/commit/68a95f41692d9b0e18b49c6249ca9e715519616c))
+* 📚 describe the CI matrix and the sitemap dating script ([bc25495](https://github.com/noshita/ktch/commit/bc25495395e9e1b5a3246b272d947680807733fd))
+* 📚 describe the per-version docs builds and maintenance branches ([0a98c7c](https://github.com/noshita/ktch/commit/0a98c7c9adbc9ab20794947aa69104b6bedf8a69))
+* 📚 fix the docstrings and template that Sphinx warned about ([b6561fc](https://github.com/noshita/ktch/commit/b6561fc47ae3b1068888dcf5bb64176efd530b81))
+* 📚 list ImageJ ROI among the supported formats ([3e2beb9](https://github.com/noshita/ktch/commit/3e2beb93fa418e6f82f75db6a81d0bafd65881d3))
+* 📚 make the README links work off GitHub ([5a65a1d](https://github.com/noshita/ktch/commit/5a65a1d4890350197e886d0ac718f62ef3af6c86))
+* 📚 note the redirect check on the release PR ([d53d3ac](https://github.com/noshita/ktch/commit/d53d3ac34595e82d5e012a11843c201010bd58f5))
+* 📚 update the outline tutorial on the direction of outlines ([dab8393](https://github.com/noshita/ktch/commit/dab83932a430e3f90d8ae85af86d3dc2d567a402))
+* 📚 write down how the supported version floors move ([539db10](https://github.com/noshita/ktch/commit/539db106bfdac394f448bb48a9c3b896f7312e4c))
+* 📚 write one sentence per line in Markdown prose ([3cd3b1a](https://github.com/noshita/ktch/commit/3cd3b1a2989829454f0ed2b0642040a6eb2509b9))
+* **harmonic:** 📚 explain registration and the side of 3D shapes ([24826b7](https://github.com/noshita/ktch/commit/24826b718d95e5d88e36836fabfb4d3231824a31))
+* **harmonic:** 📚 split ", so" clauses in comments and messages ([d8bcc01](https://github.com/noshita/ktch/commit/d8bcc01c543fda590acf80ea03007d35173de476))
+* **io:** 📚 add a how-to for ImageJ ROI files ([dd9269a](https://github.com/noshita/ktch/commit/dd9269a6a320f35dcf3608bf07a89381d879c0a6))
+
 ## [0.11.1](https://github.com/noshita/ktch/compare/v0.11.0...v0.11.1) (2026-09-12)
 
 
