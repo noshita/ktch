@@ -40,12 +40,12 @@ For shape analysis, coefficients are typically normalized to remove these effect
 - Rotation normalization: Rotate so the first harmonic is aligned with a reference axis
 - Starting point normalization: Adjust phase to a standard starting point
 
-In ktch, normalization is handled automatically:
+In ktch, registration handles normalization automatically (`registration="first_order"`, the default; see {ref}`harmonic-registration` below):
 
 ```python
 from ktch.harmonic import EllipticFourierAnalysis
 
-efa = EllipticFourierAnalysis(n_harmonics=20, norm=True)
+efa = EllipticFourierAnalysis(n_harmonics=20)
 coefficients = efa.fit_transform(outlines)
 ```
 
@@ -84,10 +84,14 @@ coefficients_3d = efa_3d.fit_transform(outlines_3d)
 
 3D normalization follows the algorithm described in Godefroy et al. (2012), removing size, orientation, and starting point variation from the first-harmonic ellipse.
 As in 2D, it also sets the offsets to 0.
+By default the running direction of each curve is kept, and it decides which side of the curve's plane faces +z (see {ref}`harmonic-registration`).
+Godefroy et al. also correct the running direction by the sign of the y-sine component of the registered first harmonic.
+With the frame's second axis taken from the minor-axis vector, that sign is never negative, and ktch does not apply the correction.
+Earlier versions of ktch did, and it never changed a correctly built frame.
 
 ### General Codomain Dimension
 
-The same expansion applies to data of any codomain dimension $D$ with `norm=False`.
+The same expansion applies to data of any codomain dimension $D$ with `registration=None`.
 Here `t` plays the role of the parameterization, analogous to `r_theta` in DHA and `theta_phi` in SPHARM.
 For $D \in \{2, 3\}$ (spatial shape coordinates) `t` defaults to automatic arc-length parameterization.
 For $D=1$ or $D>3$ the codomain holds non-shape data, `t` is required and should be derived from the corresponding shape, onto which the data is then mapped.
@@ -111,9 +115,10 @@ coefficients = sha.fit_transform(parameterized_surfaces)
 
 The codomain dimension is set by `n_dim` (default 3): use `n_dim=1` for a scalar field on the sphere, or any $D$ for an $\mathbb{R}^D$-valued field.
 
-### Registration
+### Registration of SPHARM coefficients
 
 SPHARM coefficients include position, orientation, and size, which will be removed for shape comparison.
+{ref}`harmonic-registration` below applies to every method; this section adds what is particular to SPHARM.
 `SphericalHarmonicAnalysis` removes them through its `registration` parameter (e.g., `"first_order"` uses the degree-1 ellipsoid to canonicalize orientation, the parameter sphere, and scale).
 The same registration is available as a standalone transformer, `SphericalHarmonicRegistration`, for coefficients computed elsewhere (for example, SPHARM-PDM `.coef` files read with `read_spharmpdm_coef`):
 
@@ -186,6 +191,101 @@ from ktch.harmonic import DiskHarmonicAnalysis
 dha = DiskHarmonicAnalysis(n_harmonics=10, n_dim=3)
 coefficients = dha.fit_transform(surfaces, r_theta=r_theta)
 ```
+
+(harmonic-registration)=
+
+## Registration
+
+### Shape, pose, and parameterization
+
+Harmonic coefficients describe a specimen together with two things that are not its shape: its pose (position, orientation, size) and its parameterization (where a curve starts and which way it runs, or how a disk or a sphere is laid onto a surface).
+For a 2D outline, write the coefficients of harmonic $n$ as a matrix that maps the unit circle onto the $n$-th ellipse:
+
+$$
+\begin{pmatrix} x_n \\ y_n \end{pmatrix} = C_n \begin{pmatrix} \cos n\theta \\ \sin n\theta \end{pmatrix},
+\qquad
+C_n = \begin{pmatrix} a_n & b_n \\ c_n & d_n \end{pmatrix},
+\qquad
+\theta = \frac{2\pi t}{T}.
+$$
+
+A rotation $R$ and a change of size $s$ act on every harmonic alike, $C_n \to s R C_n$, and a translation changes only the offsets $A_0$ and $C_0$.
+Moving the start point by $\varphi$ rotates the parameter of harmonic $n$ by $n\varphi$, $C_n \to C_n P(n\varphi)$ with $P(\alpha)$ the rotation by $\alpha$.
+Reversing the direction, $\theta \to -\theta$, negates the sine coefficients, $C_n \to C_n \operatorname{diag}(1, -1)$.
+All of these describe the same shape.
+Registration picks one representative of each such family, a canonical form, and distances between registered coefficients then compare shapes rather than poses or parameterizations.
+The same holds for 3D curves, where $C_n$ is $3 \times 2$, for disk harmonics, whose parameter disk can be rotated or reflected, and for spherical harmonics, where a rotation of the parameter sphere mixes the coefficients within each degree.
+
+### First-order registration
+
+The first harmonic $C_1$ maps the unit circle onto an ellipse, and its singular value decomposition $C_1 = U \Sigma V^\top$ reads the ellipse directly.
+$U$ holds the directions of the ellipse's axes, $\Sigma$ their half-lengths, and $V$ the parameter values at which the curve passes the ends of the axes.
+Rotating the specimen by $U^\top$ and moving the start point by $V$ turns $C_1$ into $\Sigma$: the major axis lies along $x$, and the curve starts at the end of the major axis.
+Dividing by the semi-major axis, or by the square root of the ellipse's area, removes size.
+This is the normalization of Kuhl and Giardina (1982) in 2D and of Godefroy et al. (2012) in 3D.
+Disk harmonics read the first-order modes of the disk the same way, and spherical harmonics the degree-1 block, whose image of the unit sphere is the first-order ellipsoid.
+
+A variant keeps the parameterization and rotates only the specimen, by the rotation nearest $C_1$ (the orthogonal factor of its polar decomposition).
+It suits inputs whose parameterizations already correspond across specimens, such as the output of SPHARM-PDM.
+Moment registration does not use the first order at all: it rotates the specimen onto the principal axes of the second moments of its coefficients and leaves the parameterization as it is.
+
+In ktch, `registration="first_order"` (the default) performs first-order registration, `align_parameter=False` the variant, and `registration="moment"` moment registration.
+`SphericalHarmonicRegistration` applies them to coefficients computed elsewhere.
+
+### What the first order leaves open
+
+The singular vectors fix the axes of the ellipse only as lines.
+Changing the signs of matching columns, $U \to UD$ and $V \to VD$ with $D$ diagonal with entries $\pm 1$, leaves $C_1 = U \Sigma V^\top$ unchanged.
+Each admissible $D$ gives another registration with the same first harmonic; together they form the residual group.
+For a 2D outline, $D = -I$ turns the specimen by a half turn and moves the start point by half a period.
+Harmonic $n$ then changes by the factor $(-1)^{n+1}$: the odd harmonics stay, and the even ones change sign.
+For a 3D curve, the half turn about the normal of the first ellipse keeps the running direction, and two more elements turn the curve over and reverse its direction.
+For spherical harmonics, the four sign patterns with determinant $+1$ act on the specimen and the parameter sphere together.
+Moment registration leaves the signs of the principal axes open in the same way, on the specimen only.
+
+### Choosing among the candidates
+
+The first order cannot decide among these candidates, and the choice needs information from elsewhere.
+Three sources are available:
+
+- The parameterization: the candidate that moves the start point, the disk, or the parameter sphere least.
+  It is right when the input's parameterizations correspond across specimens, as homologous start points do.
+- The pose: the candidate nearest the orientation in which the specimen was digitized.
+- The shape itself: an odd moment changes sign when its axis is reversed, and the candidate that makes the skewness along the registered axes positive depends on neither the parameterization nor the pose.
+
+A shape that a candidate maps onto itself, such as a centrally symmetric outline under the half turn, has every odd moment zero along the axes that candidate reverses.
+No statistic of the shape decides there: the candidates are the same shape with different correspondences.
+
+The choice matters for every later comparison.
+Specimens registered on different candidates have their coefficients changed by different elements of the residual group, and in coefficient space they separate by the candidate they were registered on rather than by their shape.
+Near a tie of the quantity that decides, a small change of the specimen, such as noise in digitization, can move it to another candidate.
+
+In ktch, `sign_method` selects the source: `"parameter"` (the default for first-order registration), `"codomain"` for the pose, and `"shape"` (the default for moment registration).
+What a source leaves tied falls back to the pose, `flip` applies a candidate the user chooses, and `transform` issues a `SignAmbiguityWarning` when a choice was a tie or within the numerical precision of its statistics.
+
+### Running direction and the side of a shape
+
+The direction in which a curve is traced, and the orientation of a disk parameterization, belong to the parameterization, and they decide which side of the shape faces the viewer.
+In 2D the plane gives a reference.
+An outline traced clockwise has $\det C_1 < 0$, and no rotation of the specimen or shift of its start point turns its first harmonic into $\Sigma$: they reach $\operatorname{diag}(\sigma_1, -\sigma_2)$ at best.
+Reversing the direction, $\theta \to -\theta$, makes the outline counterclockwise, and the same outline traced either way then gives the same coefficients.
+Mirror images, such as left and right organs, cannot be brought onto each other by rotations and need mirroring before the analysis.
+
+In 3D a curve or a surface has no such reference: reversing its direction turns it over.
+Which side of a leaf is its upper surface is biological knowledge, which neither the shape nor the pose gives with certainty.
+First-order registration therefore keeps the direction of the input in 3D, and inputs traced inconsistently need to be oriented alike.
+Where the side carries no meaning, the shape can decide it through its skewness along the normal of the first ellipse; for a nearly flat shape that skewness is small, and noise can decide the side.
+The same clockwise outline registered as a 2D outline and as a 3D curve at $z = 0$ therefore gives mirror images: 2D reverses its direction, while 3D keeps it and turns its plane over.
+
+In ktch, first-order registration reverses clockwise 2D outlines and disks, and `reversal="never"` and `align_parameter=False` keep the direction of each input.
+`orient_counterclockwise` orients 2D outlines before registration, and in 3D `reversal="align"` lets `sign_method` decide the side (see {ref}`how-to-2d-outline-registration` and {ref}`how-to-3d-side`).
+
+### Checking a registration
+
+A canonical form can be read from the coefficients themselves: after first-order registration the first harmonic is diagonal, with the semi-major axis first.
+A correction applied afterwards, or coefficients from another program, can break it.
+Which candidate each specimen sits on can be read by comparing every candidate of the specimen with a reference shape.
+In ktch, `canonical_form_report` reads the canonical form, and `flip_distances` compares the candidates with a template.
 
 ## Statistical Analysis
 

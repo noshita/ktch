@@ -90,7 +90,7 @@ fig.show()
 ## 3D EFA without normalization
 
 ```{code-cell} ipython3
-efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3, norm=False)
+efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3, registration=None)
 ```
 
 ```{code-cell} ipython3
@@ -120,7 +120,12 @@ fig.show()
 ## 3D EFA
 
 ```{code-cell} ipython3
-efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3, norm=True)
+efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3)
+```
+
+```{note}
+3D registration keeps the running direction of each curve, and that direction decides which side of the leaf faces +z.
+Trace the curves alike before registration, or let the shape decide the side; see {ref}`how-to-3d-side`.
 ```
 
 ```{code-cell} ipython3

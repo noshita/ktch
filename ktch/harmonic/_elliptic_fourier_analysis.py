@@ -100,7 +100,7 @@ class EllipticFourierAnalysis(
         the 1st-harmonic ellipse; ``"moment"`` uses the inertia tensor of all
         coefficients. Both remove translation: the offsets (index 0 of each
         axis) hold 0. Registration applies to 2D/3D shape data only.
-        `registration` must be ``None`` for``n_dim`` not in ``(2, 3)``.
+        `registration` must be ``None`` for ``n_dim`` not in ``(2, 3)``.
     scale : bool, default=True
         Whether registration removes size. ``False`` keeps size.
         Only used when ``registration != None``. (``scale=False``
@@ -191,7 +191,8 @@ class EllipticFourierAnalysis(
           most 1e-9 decides nothing; cross moments of order 2 to 4 decide what
           the skewness leaves open, then ``"codomain"``. The choice depends on
           neither the start point nor the pose, and suits outlines whose start
-          points are not homologous.
+          points are not homologous. In 3D, where the running direction is
+          arbitrary too, also pass ``reversal="align"``.
         - ``"auto"``: ``"parameter"`` for ``"first_order"``, ``"shape"``
           for ``"moment"``.
 
@@ -612,7 +613,7 @@ class EllipticFourierAnalysis(
             Elliptic Fourier coefficients.
 
             For a general codomain dimension ``n_dim=D`` with
-            ``norm=False`` the layout is, per axis, ``[cos_0..cos_n,
+            ``registration=None`` the layout is, per axis, ``[cos_0..cos_n,
             sin_0..sin_n]`` concatenated over the ``D`` axes, giving length
             ``2 * D * (n_harmonics + 1)``.  The 2D/3D cases below are special
             cases of this layout (with letter names ``a, b, c, d, ...``).

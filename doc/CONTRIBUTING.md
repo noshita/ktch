@@ -117,6 +117,8 @@ Help understand concepts and theory.
 - Explain trade-offs and alternatives
 - Connect to broader scientific context
 - Can include mathematical background
+- Lead with the theory: concepts, mathematical operations, algorithms, and their morphometric meaning and connections
+- Second, show which classes, functions, and parameters implement them; leave the behavior of each option to the API reference
 
 #### Example structure
 

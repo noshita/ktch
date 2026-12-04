@@ -41,7 +41,7 @@ labels = np.array(labels)
 
 # EFA + PCA + SVC pipeline
 pipeline = Pipeline([
-    ('efa', EllipticFourierAnalysis(n_harmonics=10, norm=True)),
+    ('efa', EllipticFourierAnalysis(n_harmonics=10)),
     ('pca', PCA(n_components=3)),
     ('svc', SVC())
 ])

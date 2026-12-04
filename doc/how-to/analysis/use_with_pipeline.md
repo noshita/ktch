@@ -62,7 +62,7 @@ outlines = [
 
 # EFA + PCA pipeline
 pipeline = Pipeline([
-    ('efa', EllipticFourierAnalysis(n_harmonics=10, norm=True)),
+    ('efa', EllipticFourierAnalysis(n_harmonics=10)),
     ('pca', PCA(n_components=2))
 ])
 
@@ -94,7 +94,7 @@ outlines = [
 t = [np.linspace(0, 2 * np.pi, 65)[1:]] * 3
 
 with sklearn.config_context(enable_metadata_routing=True):
-    efa = EllipticFourierAnalysis(n_harmonics=10, norm=True)
+    efa = EllipticFourierAnalysis(n_harmonics=10)
     efa.set_transform_request(t=True)
 
     pipeline = Pipeline([
@@ -130,7 +130,7 @@ labels = np.array(labels)
 
 # EFA + PCA + SVC pipeline
 pipeline = Pipeline([
-    ('efa', EllipticFourierAnalysis(n_harmonics=10, norm=True)),
+    ('efa', EllipticFourierAnalysis(n_harmonics=10)),
     ('pca', PCA(n_components=3)),
     ('svc', SVC())
 ])

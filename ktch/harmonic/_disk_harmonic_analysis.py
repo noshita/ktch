@@ -152,7 +152,9 @@ class DiskHarmonicAnalysis(
         ``reversal="align"``). An axis whose ``|gamma|`` is at most 1e-9
         decides nothing; cross moments of order 2 to 4 decide what the skewness
         leaves open, then ``"codomain"``. It depends on neither the disk origin nor
-        the pose. ``"auto"``: ``"parameter"`` for ``"first_order"``,
+        the pose, and suits surfaces whose disk origins are arbitrary. In 3D,
+        where the disk orientation is arbitrary too, also pass
+        ``reversal="align"``. ``"auto"``: ``"parameter"`` for ``"first_order"``,
         ``"shape"`` for ``"moment"``. Candidates still tied keep the current
         choice (for ``"moment"``, each axis with its largest-magnitude
         component positive). With ``"moment"``, ``"shape"`` reads the surface

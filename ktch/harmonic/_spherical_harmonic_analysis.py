@@ -143,7 +143,9 @@ class SphericalHarmonicAnalysis(
         smooth surface of the fitted degrees; an axis whose ``|gamma|``
         is at most 1e-9 decides nothing, cross moments of order 2 to 4 decide what
         the skewness leaves open, then ``"codomain"``. It depends on neither
-        the parameterization nor the pose. ``"auto"``: ``"parameter"`` for
+        the parameterization nor the pose, and suits surfaces whose
+        parameterizations are not shared across specimens. ``"auto"``:
+        ``"parameter"`` for
         ``"first_order"``, ``"shape"`` for ``"moment"``. A left-handed
         degree-1 block (negative determinant), whose parameter sphere
         ``"first_order"`` reflects, has no candidate near the identity:
@@ -683,7 +685,9 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
         smooth surface of the coefficients; an axis whose ``|gamma|``
         is at most 1e-9 decides nothing, cross moments of order 2 to 4 decide what
         the skewness leaves open, then ``"codomain"``. It depends on neither
-        the parameterization nor the pose. ``"auto"``: ``"parameter"`` for
+        the parameterization nor the pose, and suits surfaces whose
+        parameterizations are not shared across specimens. ``"auto"``:
+        ``"parameter"`` for
         ``"first_order"``, ``"shape"`` for ``"moment"``. A left-handed
         degree-1 block (negative determinant), whose parameter sphere
         ``"first_order"`` reflects, has no candidate near the identity:

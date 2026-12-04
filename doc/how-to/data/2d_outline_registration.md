@@ -170,7 +170,50 @@ ax[1].set_aspect('equal')
 print("starting point: ", new_staring_points[idx])
 ```
 
+## Aligning the running direction
+
+An outline can be traced counterclockwise or clockwise.
+EFA's default registration (`registration="first_order"` with `align_parameter=True`) reverses clockwise outlines, and the direction does not change their coefficients.
+The settings that keep the direction of each input (`align_parameter=False`, `reversal="never"`) and `registration="moment"` need the outlines traced alike, and the first two warn once per call when they are not.
+Two kinds of specimens break the agreement:
+
+- Mirror images, such as left and right organs.
+  Mirror one side first, for example by negating its x coordinates, and homologous points then correspond.
+- Outlines digitized in different directions.
+  `orient_counterclockwise` traces an outline counterclockwise and keeps its first point, and homologous start points stay where they are.
+
+Here a third of the wings are traced the other way round, as inconsistent digitization would leave them:
+
+```{code-cell} ipython3
+from ktch.harmonic import EllipticFourierAnalysis, orient_counterclockwise
+
+
+def signed_area(coord):
+    """Positive for a counterclockwise outline."""
+    x, y = coord[:, 0], coord[:, 1]
+    return 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
+
+
+coords_mixed = [c[::-1] if i % 3 == 0 else c for i, c in enumerate(coords)]
+print("clockwise:", sum(signed_area(c) < 0 for c in coords_mixed))
+
+coords_oriented = [orient_counterclockwise(c) for c in coords_mixed]
+print("clockwise after orienting:", sum(signed_area(c) < 0 for c in coords_oriented))
+```
+
+The oriented outlines can then be registered with a setting that keeps their direction, without the warning:
+
+```{code-cell} ipython3
+efa = EllipticFourierAnalysis(n_harmonics=20, align_parameter=False)
+coef = efa.fit_transform(coords_oriented)
+```
+
+The registration reads the direction from the first harmonic and `orient_counterclockwise` from the signed area of the points.
+The two agree when the first-harmonic ellipse carries the sign of the area, as it does for most outlines.
+They can disagree when that ellipse is very thin (see {func}`~ktch.harmonic.orient_counterclockwise`).
+
 ```{seealso}
 - {doc}`../../tutorials/harmonic/elliptic_Fourier_analysis` for a complete EFA workflow
 - {doc}`../../explanation/harmonic` for understanding harmonic-based normalization
+- {ref}`how-to-3d-side` for the side of 3D curves and surfaces
 ```

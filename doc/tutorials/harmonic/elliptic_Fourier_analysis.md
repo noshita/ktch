@@ -70,6 +70,13 @@ ax.set_aspect("equal")
 efa = EllipticFourierAnalysis(n_harmonics=20)
 ```
 
+```{note}
+The default registration aligns each outline to its first-harmonic ellipse.
+It reverses clockwise outlines, and the direction of digitization does not change the coefficients.
+Of the two ends of the major axis, it starts from the one nearest the input's start point (`sign_method="parameter"`), which suits these wings, whose outlines start at a homologous point.
+For outlines whose start points are arbitrary, pass `sign_method="shape"`; for keeping each outline's direction, see {ref}`how-to-2d-outline-registration`.
+```
+
 ```{code-cell} ipython3
 coef = efa.fit_transform(coords)
 ```
