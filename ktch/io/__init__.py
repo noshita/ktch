@@ -27,6 +27,7 @@ from ._converters import (
 )
 from ._nef import NefData, read_nef, write_nef
 from ._protocols import MorphoData, MorphoDataMixin
+from ._roi import RoiData, read_roi
 from ._spharm_pdm import (
     SpharmPdmData,
     read_spharmpdm_coef,
@@ -43,6 +44,7 @@ __all__ = [
     "ChainCodeData",
     "TPSData",
     "SpharmPdmData",
+    "RoiData",
     # I/O functions
     "read_tps",
     "write_tps",
@@ -52,6 +54,7 @@ __all__ = [
     "write_chc",
     "read_nef",
     "write_nef",
+    "read_roi",
     # Converter functions
     "nef_to_efa_coeffs",
     "efa_coeffs_to_nef",

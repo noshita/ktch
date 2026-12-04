@@ -25,6 +25,7 @@
    io.write_nef
    io.read_spharmpdm_coef
    io.write_spharmpdm_coef
+   io.read_roi
 ```
 
 ## Data Containers
@@ -40,6 +41,7 @@
    io.ChainCodeData
    io.TPSData
    io.SpharmPdmData
+   io.RoiData
 ```
 
 ## Protocols
