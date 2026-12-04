@@ -60,6 +60,7 @@ Each file format has a corresponding dataclass that holds parsed data:
 | `ChainCodeData` | `.chc` | Freeman chain codes |
 | `TPSData` | `.tps` | Landmark coordinates |
 | `SpharmPdmData` | `.coef` | SPHARM-PDM spherical harmonic coefficients |
+| `RoiData` | `.roi`, `.zip` | ImageJ regions of interest: outlines, curves and points |
 
 All containers implement the `MorphoData` protocol, providing `to_numpy()`, `to_dataframe()`, and the `__array__` interface.
 
@@ -77,4 +78,5 @@ When a bridge converter requires domain-specific logic (e.g., complex-to-real sp
 - {doc}`harmonic` for background on harmonic analysis methods
 - {doc}`../api/io` for API reference
 - {doc}`../how-to/data/load_spharm` for loading SPHARM-PDM data
+- {doc}`../how-to/data/load_roi` for loading ImageJ ROI files
 ```
