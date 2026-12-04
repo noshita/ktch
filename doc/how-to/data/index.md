@@ -12,6 +12,7 @@ Guides for loading and handling morphometric data.
     load_chc
     load_nef
     load_spharm
+    load_roi
     use_datasets
     2d_outline_registration
     3d_side
