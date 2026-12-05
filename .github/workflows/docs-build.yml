@@ -104,7 +104,6 @@ jobs:
         env:
           STRICT: ${{ inputs.strict }}
           CI: "true"
-          SPHINX_MULTIVERSION_NAME: ${{ inputs.version == 'dev' && 'main' || format('v{0}', inputs.version) }}
           KTCH_DOCS_VERSION: ${{ inputs.version == 'dev' && 'main' || format('v{0}', inputs.version) }}
         # A notebook error fails the build where the ref's conf.py sets
         # nb_execution_raise_on_error; elsewhere myst-nb logs it as a warning.

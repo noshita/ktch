@@ -120,11 +120,8 @@ version = __version__
 # The full version, including alpha/beta/rc tags.
 release = __version__
 
-# The docs build names the ref it builds (main or vX.Y.Z). v0.11 and earlier
-# read SPHINX_MULTIVERSION_NAME.
-_docs_version = os.environ.get("KTCH_DOCS_VERSION") or os.environ.get(
-    "SPHINX_MULTIVERSION_NAME", ""
-)
+# The docs build names the ref it builds (main or vX.Y.Z).
+_docs_version = os.environ.get("KTCH_DOCS_VERSION", "")
 
 # Debug output for CI
 if os.environ.get("CI"):

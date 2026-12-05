@@ -67,8 +67,7 @@ doc = [
   "myst-nb>=1.1",
   "numpydoc>=1.8",
   "pydata-sphinx-theme>=0.16",
-  # Below 9 until the docs are checked with Sphinx 9.
-  "sphinx>=8.1,<9.0",
+  "sphinx>=8.1",
   "sphinx-autobuild>=2024.10,<2026.0",
   "sphinx-favicon>=1.0.1",
   "sphinx-sitemap>=2.6",
