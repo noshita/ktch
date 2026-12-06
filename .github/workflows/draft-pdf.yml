@@ -23,7 +23,7 @@ jobs:
       - name: Build draft PDF
         # The Open Journals typesetting toolchain, i.e. the same one the JOSS
         # editorial bot runs for `@editorialbot generate pdf`.
-        uses: openjournals/openjournals-draft-action@85a18372e48f551d8af9ddb7a747de685fbbb01c # master as of 2024-07-17
+        uses: openjournals/openjournals-draft-action@85a18372e48f551d8af9ddb7a747de685fbbb01c # v1.0
         with:
           journal: joss
           paper-path: paper/paper.md

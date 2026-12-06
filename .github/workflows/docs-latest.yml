@@ -22,6 +22,5 @@ jobs:
     uses: ./.github/workflows/docs-build.yml
     with:
       version: dev
-      ref: ${{ github.sha }}
       strict: true
       upgrade: true

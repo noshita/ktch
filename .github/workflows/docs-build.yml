@@ -13,9 +13,9 @@ on:
         type: string
         required: true
       ref:
-        description: "Git ref to check out: a tag, a docs maintenance branch or main"
+        description: "Git ref to check out for a released version: a tag or a docs maintenance branch. dev builds the commit that started the run"
         type: string
-        required: true
+        default: ""
       strict:
         # Off for released versions: an older tag's own warnings must not fail
         # its rebuild.
@@ -44,12 +44,21 @@ jobs:
       artifact: ${{ steps.package.outputs.artifact }}
     env:
       VERSION: ${{ inputs.version }}
-      REF: ${{ inputs.ref }}
+      REF: ${{ inputs.version == 'dev' && github.sha || inputs.ref }}
     steps:
+      - name: Check the inputs
+        if: inputs.version != 'dev' && inputs.ref == ''
+        run: |
+          echo "::error::a released version needs a ref"
+          exit 1
+
+      # dev never takes the ref from its caller: the notebook cache below runs
+      # only for dev, and what it saves must come from the commit that started
+      # the run.
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.version == 'dev' && github.sha || inputs.ref }}
           # The build executes the ref's notebooks.
           persist-credentials: false
 
@@ -73,7 +82,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
