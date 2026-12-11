@@ -48,13 +48,17 @@ from ._registration import (
     negligible_size,
     node_chunks,
     parameter_scores,
+    remove_without_method,
     residual_patterns,
+    resolve_invariance,
     resolve_sign_method,
     running_direction,
     shape_choice,
     shift_score,
     sign_route,
+    size_measure,
     validate_flip,
+    validate_method_name,
     validate_reversal,
     validate_sign_axes,
     validate_sign_method,
@@ -95,6 +99,37 @@ class EllipticFourierAnalysis(
         parameter ``t`` is required and must be supplied explicitly (e.g.
         derived from the corresponding shape); it is not inferred from the
         codomain values.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes: moving the input by any element
+        of a listed group leaves the output unchanged. ``"translation"``,
+        ``"rotation"`` and ``"scale"`` move the outline in space;
+        ``"parameter_rotation"`` (another start point) and
+        ``"parameter_reflection"`` (the outline traced the other way,
+        ``t -> -t``) change its parameterization and leave it in place.
+        ``"reflection"`` is reserved and raises ``NotImplementedError``.
+
+        ``"auto"`` lets the other arguments decide, as before
+        ``invariant_to`` existed. With their defaults, 2D outlines lose
+        translation, rotation, scale and ``"parameter_reflection"``, and 3D
+        curves translation, rotation and scale. In 3D,
+        ``"parameter_reflection"`` is removed only with
+        ``"parameter_rotation"``.
+
+        A tuple is removed exactly. ``registration`` runs only where a listed group
+        needs a method (``"rotation"`` and the parameter groups) and is
+        ignored otherwise. ``sign_method="auto"`` and the running direction are
+        chosen to match the tuple: listing ``"parameter_rotation"`` with
+        ``"rotation"`` chooses ``sign_method="shape"``, and an explicit
+        ``sign_method`` must agree with the tuple. ``scale``, ``reversal`` and
+        ``norm`` must keep their defaults. ``()`` returns the raw
+        coefficients, ``("translation",)`` sets the constant term to 0, and
+        ``("translation", "scale")``, the pre-shape, which keeps the
+        orientation, also divides by the size that ``scale_method`` names
+        (``"centroid_size"`` by default); these three need no shape data and
+        apply to any ``n_dim``. Removing another group while keeping
+        ``"translation"``, or keeping ``"scale"`` with ``"first_order"``,
+        raises ``NotImplementedError``. A tuple that these settings cannot
+        remove exactly raises ``ValueError``, naming the sets they can remove.
     registration : {"auto", None, "first_order", "moment"}, default="auto"
         Shape-registration method. ``"auto"`` (default) registers 2D/3D shape
         data with ``"first_order"`` and leaves other dimensions unregistered
@@ -108,16 +143,17 @@ class EllipticFourierAnalysis(
         Only used when ``registration != None``. (``scale=False``
         is currently implemented for ``"moment"`` only.)
     scale_method : str or None, default=None
-        Size measure when ``scale=True``; one of ``"semi_major_axis"``,
-        ``"ellipse_area"``, ``"centroid_size"``, or ``None``.
-        ``None`` resolves to the method's
-        default (``"first_order"``: 2D ``"semi_major_axis"``, 3D
-        ``"ellipse_area"``; ``"moment"``: ``"centroid_size"``).
-        ``"semi_major_axis"`` and ``"ellipse_area"`` require
-        ``registration="first_order"``; ``"centroid_size"`` requires
-        ``registration="moment"``.
-        ``"ellipse_area"`` raises ``ValueError`` for a sample whose
-        first-order ellipse is a segment, which has no area.
+        Size measure when the size is removed; one of ``"semi_major_axis"``,
+        ``"ellipse_area"``, ``"centroid_size"``, or ``None``, with any method
+        or without one. ``None`` resolves to the method's default
+        (``"first_order"``: 2D ``"semi_major_axis"``, 3D ``"ellipse_area"``;
+        ``"moment"`` and no method: ``"centroid_size"``). The first-order
+        measures read the semi-axes of the 1st-harmonic ellipse, the area as
+        its square root; ``"centroid_size"`` is the norm of the coefficients
+        other than the offsets. ``"ellipse_area"`` raises ``ValueError`` for a
+        sample whose first-order ellipse is a segment, which has no area. With
+        ``return_transform=True``, only the measures of ``"first_order"`` are
+        accepted.
     align_parameter : bool, default=True
         Whether ``"first_order"`` aligns the parameter domain (the start point
         and, in 2D, the running direction) as well as the codomain.
@@ -365,6 +401,7 @@ class EllipticFourierAnalysis(
         norm_method: str | None = None,
         return_orientation_scale: bool = False,
         *,
+        invariant_to="auto",
         reversal: str = "auto",
         sign_method: str = "auto",
         sign_axes=None,
@@ -372,6 +409,7 @@ class EllipticFourierAnalysis(
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
+        self.invariant_to = invariant_to
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -400,7 +438,9 @@ class EllipticFourierAnalysis(
         Returns
         -------
         tuple
-            ``(method, scale, scale_method, return_extras)``.
+            ``(invariance, scale_method, return_extras)``, with the
+            :class:`Invariance` that ``invariant_to`` and the other settings
+            resolve to.
         """
         # registration <- norm (norm=False is the only active legacy signal;
         # norm=True equals the default and does not override).
@@ -410,13 +450,16 @@ class EllipticFourierAnalysis(
                     "Cannot set both `norm` (deprecated) and `registration`. "
                     "Use `registration` only."
                 )
+            if self.invariant_to != "auto":
+                raise ValueError(
+                    "norm=False (deprecated) and invariant_to both say what "
+                    "registration removes. Use invariant_to only."
+                )
             method = None
             scale = True
         else:
             method = self.registration
             scale = self.scale
-
-        method = _resolve_efa_method(method, self.n_dim)
 
         # scale_method <- norm_method
         if self.norm_method is not None:
@@ -447,11 +490,16 @@ class EllipticFourierAnalysis(
             )
         return_extras = self.return_transform or self.return_orientation_scale
 
-        return method, scale, scale_method, return_extras
+        invariance = _efa_invariance(self, method, scale, scale_method)
+        return invariance, scale_method, return_extras
 
-    def _validate_registration(self, method, scale, scale_method, return_extras):
+    def _resolve_method(self):
+        """The method the kernel runs, ``"auto"`` and ``invariant_to`` resolved."""
+        return self._resolve_registration()[0].method
+
+    def _validate_registration(self, invariance, scale_method, return_extras):
         """Validate effective registration settings; raise on bad combos."""
-        _validate_efa_registration(self, method, scale_method, return_extras)
+        _validate_efa_registration(self, invariance, scale_method, return_extras)
 
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
@@ -547,8 +595,8 @@ class EllipticFourierAnalysis(
             raise ValueError(f"n_dim must be a positive integer, got {n_dim}")
 
         # Resolve + validate registration early.
-        method, scale, scale_method, return_extras = self._resolve_registration()
-        self._validate_registration(method, scale, scale_method, return_extras)
+        invariance, scale_method, return_extras = self._resolve_registration()
+        self._validate_registration(invariance, scale_method, return_extras)
 
         if t is None:
             t_ = [None] * len(X)
@@ -573,7 +621,7 @@ class EllipticFourierAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
-        _warn_efa_records([record for _, record in results], self, method)
+        _warn_efa_records([record for _, record in results], self, invariance)
         return X_transformed
 
     def inverse_transform(self, X_transformed, t_num=100, as_frame=False):
@@ -710,15 +758,10 @@ class EllipticFourierAnalysis(
             raw_rows.append(np.append(offsets[d], _cse(diffs[:, d], dt, n_harmonics)))
             raw_rows.append(np.append(0.0, _sse(diffs[:, d], dt, n_harmonics)))
 
-        method, scale, scale_method, return_extras = self._resolve_registration()
-        self._validate_registration(method, scale, scale_method, return_extras)
-        return _register_efa_coef(
-            np.hstack(raw_rows),
-            method,
-            **_efa_settings(self),
-            scale=scale,
-            scale_method=scale_method,
-            return_extras=return_extras,
+        invariance, scale_method, return_extras = self._resolve_registration()
+        self._validate_registration(invariance, scale_method, return_extras)
+        return _register_efa(
+            np.hstack(raw_rows), invariance, self, scale_method, return_extras
         )
 
     def _transform_single_2d(
@@ -804,7 +847,8 @@ class EllipticFourierAnalysis(
             Transformed feature names.
 
         """
-        method, _, _, return_extras = self._resolve_registration()
+        invariance, _, return_extras = self._resolve_registration()
+        method = invariance.method
         include_orientation = (
             return_extras and method == "first_order" and self.n_dim in (2, 3)
         )
@@ -813,7 +857,8 @@ class EllipticFourierAnalysis(
     @property
     def _n_features_out(self):
         """Number of transformed output features."""
-        method, _, _, return_extras = self._resolve_registration()
+        invariance, _, return_extras = self._resolve_registration()
+        method = invariance.method
         base = (self.n_harmonics + 1) * (2 * self.n_dim)
         if return_extras and method == "first_order" and self.n_dim in (2, 3):
             if self.n_dim == 3:
@@ -869,6 +914,7 @@ class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
         n_jobs=None,
         verbose=0,
         *,
+        invariant_to="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
@@ -876,6 +922,7 @@ class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
     ):
         super().__init__(
             n_dim=n_dim,
+            invariant_to=invariant_to,
             method=method,
             scale=scale,
             scale_method=scale_method,
@@ -900,10 +947,10 @@ class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
                 f"2 * n_dim * (n_harmonics + 1) for n_dim={self.n_dim}."
             )
         self._n_harmonics = int(self.n_features_in_ // width) - 1
-        self._resolved_method = self._resolve_method()
+        self._resolved = self._invariance()
 
-    def _resolve_method(self):
-        return _resolve_efa_method(self.method, self.n_dim)
+    def _invariance(self, l_max=None):
+        return _efa_invariance(self, self.method, self.scale, self.scale_method)
 
     def _validate(self):
         if self.return_transform:
@@ -911,21 +958,15 @@ class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
                 "return_transform is not yet implemented for this estimator."
             )
         _validate_efa_registration(
-            self, self._resolved_method, self.scale_method, return_extras=False
+            self, self._resolved, self.scale_method, return_extras=False
         )
 
     def _register_single(self, coef_flat):
         """Register one flat vector; return it with its :class:`SampleRecord`."""
-        return _register_efa_coef(
-            coef_flat,
-            self._resolved_method,
-            **_efa_settings(self),
-            scale=self.scale,
-            scale_method=self.scale_method,
-        )
+        return _register_efa(coef_flat, self._resolved, self, self.scale_method)
 
     def _warn_records(self, records):
-        _warn_efa_records(records, self, self._resolved_method)
+        _warn_efa_records(records, self, self._resolved)
 
 
 ###########################################################
@@ -934,7 +975,6 @@ class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
 #
 ###########################################################
 
-_REGISTRATIONS = {None, "first_order", "moment", "landmark", "rotational_match"}
 _SCALE_METHODS = {None, "semi_major_axis", "ellipse_area", "centroid_size"}
 # Size measures permitted per registration method.
 _SCALE_METHODS_BY_REGISTRATION = {
@@ -956,31 +996,15 @@ def _resolve_efa_method(method, n_dim):
     return method
 
 
-def _efa_settings(est):
-    """The registration settings of ``est`` that :func:`_register_efa_coef` reads.
+def _efa_invariance(est, method, scale, scale_method):
+    """Resolve ``est.invariant_to`` with its other settings.
 
-    ``scale`` and ``scale_method`` are passed apart: the descriptor resolves
-    them from its deprecated aliases first.
+    ``method``, ``scale`` and ``scale_method`` are the requested values, with
+    the deprecated aliases of the descriptor already read. The values are
+    checked first, in the order :func:`_validate_efa_registration` checks
+    them.
     """
-    return dict(
-        n_dim=est.n_dim,
-        align_parameter=est.align_parameter,
-        reversal=est.reversal,
-        sign_method=est.sign_method,
-        sign_axes=est.sign_axes,
-        flip=est.flip,
-    )
-
-
-def _validate_efa_registration(est, method, scale_method, return_extras):
-    """Validate the registration settings of ``est`` for the resolved ``method``."""
-    if method not in _REGISTRATIONS:
-        valid = sorted(str(m) for m in _REGISTRATIONS)
-        raise ValueError(f"registration must be one of {valid}, got '{method}'")
-    if method in ("landmark", "rotational_match"):
-        raise NotImplementedError(
-            f"registration='{method}' is reserved and not implemented yet."
-        )
+    validate_method_name(method, allow_auto=True)
     if scale_method not in _SCALE_METHODS:
         raise ValueError(
             f"scale_method must be one of "
@@ -994,6 +1018,26 @@ def _validate_efa_registration(est, method, scale_method, return_extras):
         reversal=est.reversal,
         n_dim=est.n_dim,
     )
+    return resolve_invariance(
+        est.invariant_to,
+        domain="circle",
+        n_dim=est.n_dim,
+        method=method,
+        auto_method=_resolve_efa_method("auto", est.n_dim),
+        scale=scale,
+        align_parameter=est.align_parameter,
+        reversal=est.reversal,
+        sign_method=est.sign_method,
+        first_order_keeps_scale=False,
+    )
+
+
+def _validate_efa_registration(est, invariance, scale_method, return_extras):
+    """Validate the registration settings of ``est`` as ``invariance`` resolved them.
+
+    The values on their own are checked in :func:`_efa_invariance`.
+    """
+    method = invariance.method
     if method is None:
         if return_extras:
             raise ValueError(
@@ -1003,7 +1047,9 @@ def _validate_efa_registration(est, method, scale_method, return_extras):
         return
     if est.reflect:
         raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
-    validate_sign_method(est.sign_method, method, align_parameter=est.align_parameter)
+    validate_sign_method(
+        invariance.sign_method, method, align_parameter=est.align_parameter
+    )
     if est.n_dim not in (2, 3):
         raise ValueError(
             f"registration='{method}' applies to 2D/3D shape data only; "
@@ -1015,14 +1061,16 @@ def _validate_efa_registration(est, method, scale_method, return_extras):
         est.sign_axes,
         method,
         n_dim=est.n_dim,
-        normal_axis_kept=est.n_dim == 3 and est.reversal != "align",
+        normal_axis_kept=est.n_dim == 3 and invariance.reversal != "align",
     )
     validate_flip(
         est.flip, method, n_dim=est.n_dim, align_parameter=est.align_parameter
     )
-    validate_reversal(est.reversal, method, align_parameter=est.align_parameter)
+    validate_reversal(invariance.reversal, method, align_parameter=est.align_parameter)
+    # A method divides by any size measure (_register_efa); the columns of
+    # return_transform report the measures of first_order only.
     allowed = _SCALE_METHODS_BY_REGISTRATION[method]
-    if scale_method not in allowed:
+    if return_extras and scale_method not in allowed:
         raise ValueError(
             f"scale_method='{scale_method}' is not valid for "
             f"registration='{method}'; valid options: "
@@ -1041,20 +1089,22 @@ def _validate_efa_registration(est, method, scale_method, return_extras):
         )
 
 
-def _warn_efa_records(records, est, method):
+def _warn_efa_records(records, est, invariance):
     """Warn once per batch about what registration read from the samples."""
     if (
-        method == "first_order"
+        invariance.method == "first_order"
         and est.n_dim == 2
-        and (not est.align_parameter or est.reversal == "never")
+        and (not est.align_parameter or invariance.reversal == "never")
     ):
+        if not est.align_parameter:
+            setting = "align_parameter=False"
+        elif est.reversal == "never":
+            setting = "reversal='never'"
+        else:
+            setting = "invariant_to without 'parameter_reflection'"
         warn_mixed_directions(
             records,
-            setting=(
-                "align_parameter=False"
-                if not est.align_parameter
-                else "reversal='never'"
-            ),
+            setting=setting,
             remedy=(
                 "Mirror the specimens that are mirror images, then orient "
                 "the outlines with orient_counterclockwise, which agrees "
@@ -1064,8 +1114,68 @@ def _warn_efa_records(records, est, method):
         )
     warn_sign_choices(
         records,
-        sign_method=resolve_sign_method(method, est.sign_method),
+        sign_method=resolve_sign_method(invariance.method, invariance.sign_method),
     )
+
+
+def _register_efa(coef_flat, invariance, est, scale_method, return_extras=False):
+    """Register one flat EFA coefficient vector as ``invariance`` resolved it.
+
+    Without a method, translation and scale are removed by centring and
+    dividing by the size. A method divides by the size measures of its own
+    in its kernel (:func:`_register_efa_coef`). For any other measure,
+    ``moment`` keeps the size and the result is divided by the measure of
+    the input; ``first_order``, which cannot keep the size, divides by its
+    default measure, which is then exchanged for the requested one.
+    """
+    n_dim = int(est.n_dim)
+    mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, -1)
+    method = invariance.method
+    if method is None:
+        if not invariance.removed:
+            return coef_flat, SampleRecord()
+        size = (
+            _efa_size(mat, scale_method or "centroid_size") if invariance.scale else 1.0
+        )
+        return remove_without_method(mat, invariance.removed, size), SampleRecord()
+    own = scale_method in _SCALE_METHODS_BY_REGISTRATION[method]
+    untied = invariance.scale and not own
+    kernel_scale = invariance.scale and (own or method == "first_order")
+    out, record = _register_efa_coef(
+        coef_flat,
+        method,
+        n_dim=est.n_dim,
+        scale=kernel_scale,
+        scale_method=scale_method if own else None,
+        align_parameter=est.align_parameter,
+        reversal=invariance.reversal,
+        sign_method=invariance.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+        return_extras=return_extras,
+    )
+    if untied:
+        divisor = _efa_size(mat, scale_method)
+        if method == "first_order":
+            default = "semi_major_axis" if n_dim == 2 else "ellipse_area"
+            divisor /= _efa_size(mat, default)
+        out = out / divisor
+    return out, record
+
+
+def _efa_size(mat, scale_method):
+    """The size that ``scale_method`` names, of EFA coefficients.
+
+    Each row of ``mat`` holds an axis's cosine coefficients, then its sine
+    coefficients; the first-order block is the pair of harmonic 1.
+    """
+    n_harmonics = mat.shape[1] // 2 - 1
+    block = (
+        mat[:, [1, n_harmonics + 2]]
+        if n_harmonics >= 1
+        else np.zeros((mat.shape[0], 2))
+    )
+    return size_measure(mat, block, scale_method)
 
 
 def _register_efa_coef(

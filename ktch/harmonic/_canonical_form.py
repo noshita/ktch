@@ -308,7 +308,7 @@ class _Layout:
                     f"coeffs has {width} columns; this estimator returns "
                     f"{base} (or {base + extras} with return_transform)."
                 )
-            registration = estimator._resolve_registration()[0]
+            registration = estimator._resolve_method()
             layout = cls(n_dim, n_coeffs, registration, False, "efa")
             harmonics = estimator.n_harmonics
         elif isinstance(estimator, DiskHarmonicAnalysis):

@@ -31,6 +31,8 @@ from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from ktch.registration._invariance import GROUPS, PARAMETER_GROUPS, check_invariant_to
+
 from .._warnings import user_stacklevel
 
 # Tolerance for detecting a near-zero shape size.
@@ -148,6 +150,100 @@ def negligible_size(nonconstant):
     float
     """
     return _DEGREE1_RATIO_TOL * float(np.linalg.norm(nonconstant))
+
+
+def size_measure(mat, block, scale_method):
+    """The size that ``scale_method`` names, read from one sample's coefficients.
+
+    Every measure is unchanged by rotations, the parameter groups and
+    translation, and multiplies by the factor of a scaling. The first-order
+    measures read the semi-axes of the first-order ellipse or ellipsoid, the
+    singular values of ``block``.
+
+    Parameters
+    ----------
+    mat : ndarray of shape (n_dim, n_coeffs)
+        The sample's coefficients, the constant term in column 0.
+    block : ndarray of shape (n_dim, k)
+        The first-order block: the images of the parameter axes.
+    scale_method : {"centroid_size", "semi_major_axis", "ellipse_area", \
+"ellipsoid_volume"}
+        The measure. ``"centroid_size"`` is the norm of the non-constant
+        coefficients; the area and the volume give their square and cube
+        roots, so that every measure is a length.
+
+    Returns
+    -------
+    float
+
+    Raises
+    ------
+    ValueError
+        For a size too small to divide by, or ``"ellipsoid_volume"`` with
+        fewer than three semi-axes.
+    """
+    nonconstant = mat[:, 1:]
+    if scale_method == "centroid_size":
+        size = float(np.sqrt(np.sum(nonconstant**2)))
+    else:
+        axes = np.linalg.svd(block, compute_uv=False)
+        # The number of semi-axes the measure multiplies: an area or a volume
+        # is zero when its last one is negligible against the first.
+        n_axes = {"semi_major_axis": 1, "ellipse_area": 2, "ellipsoid_volume": 3}[
+            scale_method
+        ]
+        if len(axes) < n_axes:
+            raise ValueError(
+                f"scale_method={scale_method!r} needs {n_axes} semi-axes of the "
+                f"first-order block; these data have {len(axes)}."
+            )
+        if (
+            n_axes > 1
+            and 0 < axes[0]
+            and axes[n_axes - 1] <= _DEGREE1_RATIO_TOL * axes[0]
+        ):
+            ratio = axes[n_axes - 1] / axes[0]
+            raise ValueError(
+                f"Degenerate first-order block (semi-axis ratio {ratio:.2e} <= "
+                f"{_DEGREE1_RATIO_TOL:.0e}): scale_method={scale_method!r} "
+                "measures zero. Use scale_method='semi_major_axis'."
+            )
+        size = float(np.prod(axes[:n_axes]))
+        if scale_method == "ellipse_area":
+            size = float(np.sqrt(np.pi * size))
+        elif scale_method == "ellipsoid_volume":
+            size = float((4.0 / 3.0 * np.pi * size) ** (1.0 / 3.0))
+    if not size > negligible_size(nonconstant):
+        raise ValueError(
+            f"Degenerate shape: scale_method={scale_method!r} gives a size of "
+            f"{size:.2e}, too small to divide by. Choose another scale_method, "
+            "or keep the size."
+        )
+    return size
+
+
+def remove_without_method(mat, removed, size):
+    """Remove translation and scale from one sample, with no method.
+
+    Parameters
+    ----------
+    mat : ndarray of shape (n_dim, n_coeffs)
+        The sample's coefficients, the constant term in column 0.
+    removed : tuple of str
+        The removed groups: ``"translation"``, and ``"scale"`` with it.
+    size : float
+        The divisor when ``"scale"`` is removed.
+
+    Returns
+    -------
+    ndarray of shape (n_dim * n_coeffs,)
+    """
+    out = np.array(mat, dtype=float)
+    if "translation" in removed:
+        out[:, 0] = 0.0
+    if "scale" in removed:
+        out /= size
+    return out.ravel()
 
 
 def infer_l_max(n_features, n_dim):
@@ -321,15 +417,7 @@ def validate_registration(
         For reserved methods, unimplemented ``first_order``,
         ``return_transform``, or ``reflect=True``.
     """
-    if method not in _VALID_REGISTRATIONS:
-        raise ValueError(
-            f"registration must be one of "
-            f"{sorted(str(m) for m in _VALID_REGISTRATIONS)}, got '{method}'"
-        )
-    if method in _RESERVED_REGISTRATIONS:
-        raise NotImplementedError(
-            f"registration='{method}' is reserved and not implemented yet."
-        )
+    validate_method_name(method)
     # Each argument's own values are checked whatever the method: a mistake
     # shows before registration is switched on.
     validate_values(
@@ -381,6 +469,27 @@ def validate_registration(
     if return_transform:
         raise NotImplementedError(
             "return_transform is not yet implemented for this estimator."
+        )
+
+
+def validate_method_name(method, *, allow_auto=False):
+    """Validate a registration method's name.
+
+    Raises
+    ------
+    ValueError
+        For an unknown name (``"auto"`` is known only with ``allow_auto``).
+    NotImplementedError
+        For a reserved name.
+    """
+    if method not in _VALID_REGISTRATIONS and not (allow_auto and method == "auto"):
+        raise ValueError(
+            f"registration must be one of "
+            f"{sorted(str(m) for m in _VALID_REGISTRATIONS)}, got '{method}'"
+        )
+    if method in _RESERVED_REGISTRATIONS:
+        raise NotImplementedError(
+            f"registration='{method}' is reserved and not implemented yet."
         )
 
 
@@ -701,6 +810,254 @@ def sign_route(sign_method):
     if sign_method in ("parameter", "shape"):
         return (sign_method, "codomain")
     return ("codomain",)
+
+
+def removed_groups(
+    domain, n_dim, method, *, scale, align_parameter, reversal, sign_method
+):
+    """The groups that a resolved registration setting removes.
+
+    A group is removed when every element of it leaves the output unchanged.
+    These rules were measured by applying random elements of each group to
+    the inputs of every valid setting; ``test_invariant_to.py`` repeats the
+    measurement.
+
+    Parameters
+    ----------
+    domain : {"circle", "disk", "sphere"}
+        The parameter domain of the basis.
+    n_dim : int
+        Codomain dimension.
+    method : {None, "first_order", "moment"}
+        The resolved registration method.
+    scale : bool
+        Whether the method divides by a size.
+    align_parameter, reversal, sign_method
+        As the estimators take them.
+
+    Returns
+    -------
+    tuple of str
+        The removed groups, in the order of
+        :data:`ktch.registration._invariance.GROUPS`.
+    """
+    if method is None:
+        return ()
+    removed = {"translation"}
+    if scale:
+        removed.add("scale")
+    rule = resolve_sign_method(method, sign_method)
+    # The rule decides the half turn that degree 1 leaves open: "codomain"
+    # reads it from the pose, "parameter" from the input's parameterization.
+    if rule != "codomain":
+        removed.add("rotation")
+    if method == "first_order" and align_parameter:
+        if rule != "parameter":
+            removed.add("parameter_rotation")
+        if domain != "sphere" and n_dim == 2:
+            # A clockwise curve or disk is reversed whatever the rule.
+            if reversal != "never":
+                removed.add("parameter_reflection")
+        elif rule != "parameter" and (domain == "sphere" or reversal == "align"):
+            removed.add("parameter_reflection")
+    return tuple(group for group in GROUPS if group in removed)
+
+
+@dataclass(frozen=True)
+class Invariance:
+    """What an estimator removes, and the settings its kernel runs with.
+
+    Attributes
+    ----------
+    removed : tuple of str
+        The removed groups, in the order of
+        :data:`ktch.registration._invariance.GROUPS`.
+    method : {None, "first_order", "moment"}
+        The method the kernel runs. Without one, ``"translation"`` and
+        ``"scale"`` in ``removed`` are removed by centring and dividing by a
+        size.
+    scale : bool
+        Whether the size is removed.
+    reversal : str
+        The ``reversal`` value the kernel reads.
+    sign_method : str
+        The ``sign_method`` value the kernel reads.
+    """
+
+    removed: tuple
+    method: str | None
+    scale: bool
+    reversal: str
+    sign_method: str
+
+
+def resolve_invariance(
+    invariant_to,
+    *,
+    domain,
+    n_dim,
+    method,
+    auto_method,
+    scale,
+    align_parameter,
+    reversal,
+    sign_method,
+    first_order_keeps_scale,
+):
+    """Resolve ``invariant_to`` together with the other registration settings.
+
+    With ``invariant_to="auto"`` the other settings decide, as before
+    ``invariant_to`` existed, and the result names the groups they remove.
+    With a tuple, the result removes exactly the listed groups: the method
+    runs only where a group needs one, and ``sign_method="auto"`` and the
+    direction of the parameterization are chosen to match the tuple.
+
+    Parameters
+    ----------
+    invariant_to : "auto" or iterable of str
+        The requested groups.
+    domain : {"circle", "disk", "sphere"}
+        The parameter domain of the basis.
+    n_dim : int
+        Codomain dimension.
+    method : {"auto", None, "first_order", "moment"}
+        The requested method (``registration`` or ``method``).
+    auto_method : {None, "first_order"}
+        What ``method="auto"`` resolves to for this estimator and its data.
+    scale, align_parameter, reversal, sign_method
+        As the estimators take them.
+    first_order_keeps_scale : bool
+        Whether this estimator's ``first_order`` can keep the size.
+
+    Returns
+    -------
+    Invariance
+
+    Raises
+    ------
+    ValueError
+        For settings that contradict the tuple, or a tuple that no setting
+        of this estimator removes exactly.
+    NotImplementedError
+        For a valid tuple without an implementation.
+    """
+    requested = check_invariant_to(invariant_to)
+    resolved = auto_method if method == "auto" else method
+    if requested == "auto":
+        removed = removed_groups(
+            domain,
+            n_dim,
+            resolved,
+            scale=scale,
+            align_parameter=align_parameter,
+            reversal=reversal,
+            sign_method=sign_method,
+        )
+        return Invariance(removed, resolved, scale, reversal, sign_method)
+
+    if scale is not True:
+        raise ValueError(
+            "scale=False and invariant_to both say whether the size is "
+            "removed. Leave scale at its default, and leave 'scale' out of "
+            "invariant_to to keep the size."
+        )
+    if reversal != "auto":
+        raise ValueError(
+            f"reversal={reversal!r} and invariant_to both say whether the "
+            "direction of the parameterization is removed. Leave reversal at "
+            "its default, and list 'parameter_reflection' in invariant_to to "
+            "remove it."
+        )
+    keeps_scale = "scale" not in requested
+    needs_method = [g for g in requested if g == "rotation" or g in PARAMETER_GROUPS]
+    if not needs_method:
+        if "scale" in requested and "translation" not in requested:
+            raise NotImplementedError(
+                "Removing 'scale' while keeping 'translation' is not "
+                "implemented. Add 'translation' to invariant_to."
+            )
+        return Invariance(requested, None, not keeps_scale, "auto", sign_method)
+
+    if resolved is None:
+        if method is None:
+            raise ValueError(
+                f"registration=None runs no method, and removing {needs_method} "
+                "needs one. Pass registration='auto' or name a method."
+            )
+        raise ValueError(
+            f"Removing {needs_method} needs a registration method, and "
+            f"registration='auto' resolves to none for these data "
+            f"(n_dim={n_dim}). Name a method that applies to them."
+        )
+    if resolved in _RESERVED_REGISTRATIONS:
+        raise NotImplementedError(
+            f"registration='{resolved}' is reserved and not implemented yet."
+        )
+    if "translation" not in requested:
+        raise NotImplementedError(
+            f"Removing {needs_method} while keeping 'translation' is not "
+            "implemented. Add 'translation' to invariant_to."
+        )
+    if keeps_scale and resolved == "first_order" and not first_order_keeps_scale:
+        raise NotImplementedError(
+            "Keeping the size with registration='first_order' is not "
+            "implemented for this estimator. Add 'scale' to invariant_to, or "
+            "use registration='moment'."
+        )
+    parameter_groups = [g for g in requested if g in PARAMETER_GROUPS]
+    if parameter_groups and resolved == "moment":
+        raise ValueError(
+            "registration='moment' keeps the parameterization of the input and "
+            f"removes no parameter group. Use registration='first_order', or "
+            f"leave {parameter_groups} out of invariant_to."
+        )
+    if parameter_groups and not align_parameter:
+        raise ValueError(
+            "align_parameter=False keeps the parameterization of the input and "
+            f"removes no parameter group. Leave {parameter_groups} out of "
+            "invariant_to, or pass align_parameter=True."
+        )
+
+    all_rules = ("auto", "shape", "codomain", "parameter")
+    rules = all_rules if sign_method == "auto" else (sign_method,)
+    reversals = (
+        ("auto", "align", "never")
+        if resolved == "first_order" and align_parameter and domain != "sphere"
+        else ("auto",)
+    )
+
+    def removes(rule, direction):
+        return removed_groups(
+            domain,
+            n_dim,
+            resolved,
+            scale=not keeps_scale,
+            align_parameter=align_parameter,
+            reversal=direction,
+            sign_method=rule,
+        )
+
+    for rule in rules:
+        for direction in reversals:
+            if removes(rule, direction) == requested:
+                return Invariance(requested, resolved, not keeps_scale, direction, rule)
+    if sign_method != "auto" and any(
+        removes(rule, d) == requested for rule in all_rules for d in reversals
+    ):
+        raise ValueError(
+            f"With sign_method={sign_method!r}, registration='{resolved}' does "
+            f"not remove exactly {list(requested)}. Leave sign_method='auto', "
+            "and invariant_to chooses the rule."
+        )
+    options = sorted(
+        {removes(rule, d) for rule in all_rules for d in reversals},
+        key=lambda groups: (len(groups), groups),
+    )
+    raise ValueError(
+        f"registration='{resolved}' cannot remove exactly {list(requested)} "
+        f"here. With these settings it removes one of: "
+        f"{[list(groups) for groups in options]}."
+    )
 
 
 @dataclass(frozen=True)
@@ -1694,6 +2051,9 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         Number of parallel jobs over samples.
     verbose : int, default=0
         Verbosity level.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes; concrete registrations state
+        the names they accept and what ``"auto"`` resolves to.
     """
 
     def __init__(
@@ -1708,12 +2068,14 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         n_jobs=None,
         verbose=0,
         *,
+        invariant_to="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
         flip=None,
     ):
         self.n_dim = n_dim
+        self.invariant_to = invariant_to
         self.method = method
         self.scale = scale
         self.scale_method = scale_method
@@ -1734,9 +2096,22 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
     def _validate(self):
         """Validate registration settings; raise on invalid combinations."""
 
-    def _resolve_method(self):
-        """Resolve ``method`` to a concrete registration method."""
-        return self.method
+    def _invariance(self, l_max=None):
+        """Resolve ``invariant_to`` with the other settings (subclass hook).
+
+        Returns an :class:`Invariance`; ``l_max`` defaults to the degree
+        inferred in ``fit``.
+        """
+        raise NotImplementedError
+
+    def _resolve_method(self, l_max=None):
+        """The method the kernel runs, ``"auto"`` and ``invariant_to`` resolved."""
+        return self._invariance(l_max).method
+
+    @property
+    def _resolved_method(self):
+        """The method resolved in ``fit``."""
+        return self._resolved.method
 
     def _register_single(self, coef_flat):
         """Register one flat sample vector (subclass kernel).
@@ -1749,7 +2124,9 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         """Warn once per batch from the samples' records (subclass hook)."""
         warn_sign_choices(
             records,
-            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
+            sign_method=resolve_sign_method(
+                self._resolved.method, self._resolved.sign_method
+            ),
         )
 
     # -- scikit-learn API -------------------------------------------------
@@ -1806,4 +2183,4 @@ class _BaseHarmonicRegistration(OneToOneFeatureMixin, _BaseRegistration):
 
     def _setup(self, X):
         self._l_max = infer_l_max(self.n_features_in_, self.n_dim)
-        self._resolved_method = self._resolve_method()
+        self._resolved = self._invariance()

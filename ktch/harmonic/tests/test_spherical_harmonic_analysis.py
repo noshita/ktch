@@ -1245,11 +1245,10 @@ class TestSPHARMRegistration:
                 method=registration, reflect=True
             ).fit_transform(raw)
 
-    def test_invalid_scale_method_for_moment(self):
+    def test_a_measure_of_another_basis_raises(self):
         sha = SphericalHarmonicAnalysis(
-            n_harmonics=2, registration="moment", scale_method="ellipsoid_volume"
+            n_harmonics=2, registration="moment", scale_method="ellipse_area"
         )
-        # ellipsoid_volume is a first_order measure, not valid for moment
         with pytest.raises(ValueError, match="not valid for"):
             sha.transform([np.zeros((10, 3))], theta_phi=[np.zeros((10, 2))])
 
@@ -1436,7 +1435,7 @@ class TestSphericalHarmonicRegistration:
         raw = self._raw_coeffs(2, seed=29, n_samples=1)
         with pytest.raises(ValueError, match="not valid for"):
             SphericalHarmonicRegistration(
-                method="first_order", scale_method="centroid_size"
+                method="first_order", scale_method="ellipse_area"
             ).fit(raw)
 
     def test_invalid_method(self):

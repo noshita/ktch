@@ -957,9 +957,9 @@ class TestDHARegistration:
         with pytest.raises(ValueError, match="2D/3D"):
             dha.fit_transform([vertices], r_theta=[r_theta])
 
-    def test_invalid_scale_method_for_moment(self):
+    def test_a_measure_of_another_basis_raises(self):
         dha = DiskHarmonicAnalysis(
-            n_harmonics=2, registration="moment", scale_method="ellipse_area"
+            n_harmonics=2, registration="moment", scale_method="ellipsoid_volume"
         )
         with pytest.raises(ValueError, match="not valid for"):
             dha.transform([np.zeros((10, 3))], r_theta=[np.zeros((10, 2))])

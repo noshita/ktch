@@ -48,12 +48,17 @@ from ._registration import (
     negligible_size,
     node_chunks,
     proper_sign_patterns,
+    remove_without_method,
+    resolve_invariance,
     resolve_sign_method,
     shape_choice,
     sign_route,
+    size_measure,
     validate_flip,
+    validate_method_name,
     validate_registration,
     validate_sign_axes,
+    validate_values,
     warn_sign_choices,
 )
 
@@ -98,6 +103,35 @@ class SphericalHarmonicAnalysis(
         of the :math:`\mathbb{R}^D`-valued function expanded on the sphere.
         Any positive integer is supported; ``3`` is the common surface
         mapping and ``1`` corresponds to a scalar field on the sphere.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes: moving the input by any element
+        of a listed group leaves the output unchanged. ``"translation"``,
+        ``"rotation"`` and ``"scale"`` move the surface in space;
+        ``"parameter_rotation"`` (a rotation of the parameter sphere) and
+        ``"parameter_reflection"`` (its reflection, ``phi -> -phi``) change
+        its parameterization and leave it in place. ``"reflection"`` is
+        reserved and raises ``NotImplementedError``.
+
+        ``"auto"`` lets the other arguments decide, as before
+        ``invariant_to`` existed. With their defaults, 3D surfaces lose
+        translation, rotation and scale. The two parameter groups are removed
+        only together.
+
+        A tuple is removed exactly. ``registration`` runs only where a listed group
+        needs a method (``"rotation"`` and the parameter groups) and is
+        ignored otherwise. ``sign_method="auto"`` and the side of the sphere are
+        chosen to match the tuple: listing ``"parameter_rotation"`` with
+        ``"rotation"`` chooses ``sign_method="shape"``, and an explicit
+        ``sign_method`` must agree with the tuple. ``scale`` and ``reversal`` must keep
+        their defaults. ``()`` returns the raw coefficients,
+        ``("translation",)`` sets the constant term to 0, and
+        ``("translation", "scale")``, the pre-shape, which keeps the
+        orientation, also divides by the size that ``scale_method`` names
+        (``"centroid_size"`` by default); these three need no shape data and
+        apply to any ``n_dim``. Removing another group while keeping
+        ``"translation"`` raises ``NotImplementedError``. A tuple
+        that these settings cannot remove exactly raises ``ValueError``,
+        naming the sets they can remove.
     registration : {"auto", None, "first_order", "moment"}, default="auto"
         Shape-registration method (2D/3D shape data only). ``"auto"`` (default)
         registers the 3D surface case (``n_dim=3``) with ``"first_order"`` and
@@ -111,10 +145,13 @@ class SphericalHarmonicAnalysis(
         Whether registration removes size or keeps it.
         Only used when ``registration != None``.
     scale_method : str or None, default=None
-        Size measure when ``scale=True``; one of ``"semi_major_axis"``,
-        ``"ellipsoid_volume"``, ``"centroid_size"``, or ``None``. ``None``
-        resolves to the method default (``"first_order"``:
-        ``"semi_major_axis"``; ``"moment"``: ``"centroid_size"``).
+        Size measure when the size is removed; one of ``"semi_major_axis"``,
+        ``"ellipsoid_volume"``, ``"centroid_size"``, or ``None``, with any
+        method or without one. ``None`` resolves to the method default
+        (``"first_order"``: ``"semi_major_axis"``; ``"moment"`` and no method:
+        ``"centroid_size"``). The first-order measures read the semi-axes of
+        the degree-1 ellipsoid, the volume as its cube root;
+        ``"centroid_size"`` is the norm of the non-constant coefficients.
         ``"ellipsoid_volume"`` raises ``ValueError`` for a sample whose
         first-order ellipsoid is flat, which has no volume.
     align_parameter : bool, default=True
@@ -243,12 +280,6 @@ class SphericalHarmonicAnalysis(
 
     """
 
-    # Size measures permitted per registration method (SPHARM = ellipsoid-based).
-    _SCALE_METHODS_BY_REGISTRATION = {
-        "first_order": {None, "semi_major_axis", "ellipsoid_volume"},
-        "moment": {None, "centroid_size"},
-    }
-
     def __init__(
         self,
         n_harmonics=10,
@@ -262,6 +293,7 @@ class SphericalHarmonicAnalysis(
         n_jobs=None,
         verbose=0,
         *,
+        invariant_to="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
@@ -269,6 +301,7 @@ class SphericalHarmonicAnalysis(
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
+        self.invariant_to = invariant_to
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -282,64 +315,27 @@ class SphericalHarmonicAnalysis(
         self.n_jobs = n_jobs
         self.verbose = verbose
 
-    def _resolve_method(self):
-        """Resolve ``"auto"`` to a concrete method: ``"first_order"`` for the
-        3D surface case (``n_dim=3``) with at least the l=1 modes, ``None``
-        otherwise.
+    def _invariance(self):
+        """Resolve ``invariant_to`` with the other settings.
+
+        See :func:`_spharm_invariance`.
         """
-        if self.registration == "auto":
-            if self.n_dim == 3 and self.n_harmonics >= 1:
-                return "first_order"
-            return None
-        return self.registration
+        return _spharm_invariance(self, self.registration, self.n_harmonics)
+
+    def _resolve_method(self):
+        """The method the kernel runs, ``"auto"`` and ``invariant_to`` resolved."""
+        return self._invariance().method
 
     def _validate_registration(self):
         """Validate registration settings (raises on invalid combinations)."""
-        method = self._resolve_method()
-        validate_registration(
-            method,
-            self.scale_method,
-            self._SCALE_METHODS_BY_REGISTRATION,
-            n_dim=self.n_dim,
-            return_transform=self.return_transform,
-            allow_first_order=True,
-            reflect=self.reflect,
-            sign_method=self.sign_method,
-            sign_axes=self.sign_axes,
-            align_parameter=self.align_parameter,
-            flip=self.flip,
-            allow_flip_index=True,
-            reversal=self.reversal,
-        )
-        if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
-            raise ValueError(
-                "sign_method='parameter' with registration='moment' keeps the "
-                "frame of align_parameter=False, which SPHARM has for n_dim=3 "
-                "only. Use sign_method='shape' or 'codomain'."
-            )
-        if method == "first_order" and self.n_dim != 3:
-            raise ValueError(
-                "registration='first_order' for SPHARM requires n_dim=3 (the "
-                "l=1 ellipsoid spans a full 3D frame). Use registration="
-                "'moment' or None for n_dim=2."
-            )
+        _validate_spharm_registration(self, self._invariance())
 
     def _register(self, coef_flat):
         """Apply the configured registration to one flat coefficient vector.
 
         Returns the registered vector and the sample's :class:`SampleRecord`.
         """
-        return _register_spharm_coef(
-            coef_flat,
-            self.n_dim,
-            self._resolve_method(),
-            scale=self.scale,
-            scale_method=self.scale_method,
-            align_parameter=self.align_parameter,
-            sign_method=self.sign_method,
-            flip=self.flip,
-            sign_axes=self.sign_axes,
-        )
+        return _register_spharm(coef_flat, self._invariance(), self)
 
     def _first_order_register(self, coef_flat):
         """first_order registration for SPHARM (n_dim=3), coefficient-only.
@@ -499,9 +495,10 @@ class SphericalHarmonicAnalysis(
             delayed(call_for_sample)(i, self._transform_single, X_[i], theta_phi[i])
             for i in range(len(X_))
         )
+        invariance = self._invariance()
         warn_sign_choices(
             [record for _, record in results],
-            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
+            sign_method=resolve_sign_method(invariance.method, invariance.sign_method),
         )
 
         return np.stack([coef for coef, _ in results])
@@ -634,6 +631,35 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     n_dim : int, default=3
         Codomain dimension. ``first_order`` requires ``3`` (the l=1 ellipsoid
         spans a full 3D frame).
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes: moving the input by any element
+        of a listed group leaves the output unchanged. ``"translation"``,
+        ``"rotation"`` and ``"scale"`` move the surface in space;
+        ``"parameter_rotation"`` (a rotation of the parameter sphere) and
+        ``"parameter_reflection"`` (its reflection, ``phi -> -phi``) change
+        its parameterization and leave it in place. ``"reflection"`` is
+        reserved and raises ``NotImplementedError``.
+
+        ``"auto"`` lets the other arguments decide, as before
+        ``invariant_to`` existed. With their defaults, 3D surfaces lose
+        translation, rotation and scale. The two parameter groups are removed
+        only together.
+
+        A tuple is removed exactly. ``method`` runs only where a listed group
+        needs a method (``"rotation"`` and the parameter groups) and is
+        ignored otherwise. ``sign_method="auto"`` and the side of the sphere are
+        chosen to match the tuple: listing ``"parameter_rotation"`` with
+        ``"rotation"`` chooses ``sign_method="shape"``, and an explicit
+        ``sign_method`` must agree with the tuple. ``scale`` and ``reversal`` must keep
+        their defaults. ``()`` returns the raw coefficients,
+        ``("translation",)`` sets the constant term to 0, and
+        ``("translation", "scale")``, the pre-shape, which keeps the
+        orientation, also divides by the size that ``scale_method`` names
+        (``"centroid_size"`` by default); these three need no shape data and
+        apply to any ``n_dim``. Removing another group while keeping
+        ``"translation"`` raises ``NotImplementedError``. A tuple
+        that these settings cannot remove exactly raises ``ValueError``,
+        naming the sets they can remove.
     method : {"auto", None, "first_order", "moment"}, default="auto"
         Registration method. ``"auto"`` resolves to ``"first_order"`` for
         ``n_dim=3`` and inferred ``l_max >= 1``, and ``None`` otherwise.
@@ -646,9 +672,14 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     scale : bool, default=True
         Whether registration removes size (shape space) or keeps it (form
         space). Ignored when the resolved method is ``None``.
-    scale_method : {None, "semi_major_axis", "ellipsoid_volume"}, default=None
-        Size measure when ``scale=True``. ``None`` resolves to the method
-        default (``"first_order"``: ``"semi_major_axis"``).
+    scale_method : {None, "semi_major_axis", "ellipsoid_volume", \
+"centroid_size"}, default=None
+        Size measure when the size is removed, with any method or without
+        one. ``None`` resolves to the method default (``"first_order"``:
+        ``"semi_major_axis"``; ``"moment"`` and no method:
+        ``"centroid_size"``). The first-order measures read the semi-axes of
+        the degree-1 ellipsoid, the volume as its cube root;
+        ``"centroid_size"`` is the norm of the non-constant coefficients.
         ``"ellipsoid_volume"`` raises ``ValueError`` for a sample whose
         first-order ellipsoid is flat, which has no volume.
     align_parameter : bool, default=True
@@ -786,67 +817,18 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     (4, 48)
     """
 
-    # Size measures permitted per registration method.
-    _SCALE_METHODS_BY_REGISTRATION = {
-        "first_order": {None, "semi_major_axis", "ellipsoid_volume"},
-        "moment": {None, "centroid_size"},
-    }
-
-    def _resolve_method(self, l_max=None):
-        """Resolve ``"auto"`` to ``"first_order"`` (3D surface with l>=1) or
-        ``None``. ``l_max`` defaults to the one inferred in ``fit``.
-        """
+    def _invariance(self, l_max=None):
+        """Resolve the settings; ``l_max`` defaults to the one inferred in ``fit``."""
         if l_max is None:
             l_max = self._l_max
-        if self.method == "auto":
-            if self.n_dim == 3 and l_max >= 1:
-                return "first_order"
-            return None
-        return self.method
+        return _spharm_invariance(self, self.method, l_max)
 
     def _validate(self):
-        method = self._resolved_method
-        validate_registration(
-            method,
-            self.scale_method,
-            self._SCALE_METHODS_BY_REGISTRATION,
-            n_dim=self.n_dim,
-            return_transform=self.return_transform,
-            allow_first_order=True,
-            reflect=self.reflect,
-            sign_method=self.sign_method,
-            sign_axes=self.sign_axes,
-            align_parameter=self.align_parameter,
-            flip=self.flip,
-            allow_flip_index=True,
-            reversal=self.reversal,
-        )
-        if method == "moment" and self.sign_method == "parameter" and self.n_dim != 3:
-            raise ValueError(
-                "sign_method='parameter' with registration='moment' keeps the "
-                "frame of align_parameter=False, which SPHARM has for n_dim=3 "
-                "only. Use sign_method='shape' or 'codomain'."
-            )
-        if method == "first_order" and self.n_dim != 3:
-            raise ValueError(
-                "registration='first_order' for SPHARM requires n_dim=3 (the "
-                "l=1 ellipsoid spans a full 3D frame). Use registration="
-                "'moment' or None for n_dim=2."
-            )
+        _validate_spharm_registration(self, self._resolved)
 
     def _register_single(self, coef_flat):
         """Register one flat vector; return it with its :class:`SampleRecord`."""
-        return _register_spharm_coef(
-            coef_flat,
-            self.n_dim,
-            self._resolved_method,
-            scale=self.scale,
-            scale_method=self.scale_method,
-            align_parameter=self.align_parameter,
-            sign_method=self.sign_method,
-            flip=self.flip,
-            sign_axes=self.sign_axes,
-        )
+        return _register_spharm(coef_flat, self._resolved, self)
 
 
 ###########################################################
@@ -1093,6 +1075,125 @@ def _register_spharm_coef(
             sign_tol=sign_tol,
         )
     raise NotImplementedError(f"registration='{method}' is not implemented yet.")
+
+
+# Size measures of SPHARM. Each method divides by its own measures in its
+# kernel; any other measure is applied after it (_register_spharm).
+_SCALE_METHODS = {None, "semi_major_axis", "ellipsoid_volume", "centroid_size"}
+_SCALE_METHODS_BY_REGISTRATION = {
+    "first_order": {None, "semi_major_axis", "ellipsoid_volume"},
+    "moment": {None, "centroid_size"},
+}
+
+
+def _spharm_invariance(est, method, l_max):
+    """Resolve ``est.invariant_to`` with its other settings.
+
+    ``method`` is the requested method (``registration`` or ``method``) and
+    ``l_max`` the degree ``"auto"`` reads. The values are checked first, in
+    the order :func:`validate_registration` checks them.
+    """
+    validate_method_name(method, allow_auto=True)
+    validate_values(
+        sign_method=est.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+        reversal=est.reversal,
+        n_dim=est.n_dim,
+        allow_flip_index=True,
+    )
+    return resolve_invariance(
+        est.invariant_to,
+        domain="sphere",
+        n_dim=est.n_dim,
+        method=method,
+        auto_method="first_order" if est.n_dim == 3 and l_max >= 1 else None,
+        scale=est.scale,
+        align_parameter=est.align_parameter,
+        reversal=est.reversal,
+        sign_method=est.sign_method,
+        first_order_keeps_scale=True,
+    )
+
+
+def _validate_spharm_registration(est, invariance):
+    """Validate the registration settings of ``est`` as ``invariance`` resolved them."""
+    method = invariance.method
+    validate_registration(
+        method,
+        est.scale_method,
+        {"first_order": _SCALE_METHODS, "moment": _SCALE_METHODS},
+        n_dim=est.n_dim,
+        return_transform=est.return_transform,
+        allow_first_order=True,
+        reflect=est.reflect,
+        sign_method=invariance.sign_method,
+        sign_axes=est.sign_axes,
+        align_parameter=est.align_parameter,
+        flip=est.flip,
+        allow_flip_index=True,
+        reversal=invariance.reversal,
+    )
+    if "scale" in invariance.removed and est.scale_method not in _SCALE_METHODS:
+        raise ValueError(
+            f"scale_method must be one of {sorted(map(str, _SCALE_METHODS))}, "
+            f"got {est.scale_method!r}."
+        )
+    if method == "moment" and invariance.sign_method == "parameter" and est.n_dim != 3:
+        raise ValueError(
+            "sign_method='parameter' with registration='moment' keeps the "
+            "frame of align_parameter=False, which SPHARM has for n_dim=3 "
+            "only. Use sign_method='shape' or 'codomain'."
+        )
+    if method == "first_order" and est.n_dim != 3:
+        raise ValueError(
+            "registration='first_order' for SPHARM requires n_dim=3 (the "
+            "l=1 ellipsoid spans a full 3D frame). Use registration="
+            "'moment' or None for n_dim=2."
+        )
+
+
+def _register_spharm(coef_flat, invariance, est):
+    """Register one flat SPHARM coefficient vector as ``invariance`` resolved it.
+
+    Without a method, translation and scale are removed by centring and
+    dividing by the size. A method divides by the size measures of its own
+    in its kernel (:func:`_register_spharm_coef`); for any other measure it
+    keeps the size, and the result is divided by the measure of the input.
+    """
+    n_dim = est.n_dim
+    mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, -1)
+    method = invariance.method
+    if method is None:
+        if not invariance.removed:
+            return np.asarray(coef_flat, dtype=float), SampleRecord()
+        size = (
+            _spharm_size(mat, est.scale_method or "centroid_size")
+            if invariance.scale
+            else 1.0
+        )
+        return remove_without_method(mat, invariance.removed, size), SampleRecord()
+    own = est.scale_method in _SCALE_METHODS_BY_REGISTRATION[method]
+    out, record = _register_spharm_coef(
+        coef_flat,
+        n_dim,
+        method,
+        scale=invariance.scale and own,
+        scale_method=est.scale_method if own else None,
+        align_parameter=est.align_parameter,
+        sign_method=invariance.sign_method,
+        flip=est.flip,
+        sign_axes=est.sign_axes,
+    )
+    if invariance.scale and not own:
+        out = out / _spharm_size(mat, est.scale_method)
+    return out, record
+
+
+def _spharm_size(mat, scale_method):
+    """The size that ``scale_method`` names, of SPHARM coefficients."""
+    block = _degree1_block(mat) if mat.shape[1] >= 4 else np.zeros((mat.shape[0], 3))
+    return size_measure(mat, block, scale_method)
 
 
 def _axis_prefixes(n_dim: int) -> list[str]:

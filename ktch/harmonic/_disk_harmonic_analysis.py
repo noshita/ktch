@@ -48,14 +48,19 @@ from ._registration import (
     negligible_size,
     node_chunks,
     parameter_scores,
+    remove_without_method,
     residual_patterns,
+    resolve_invariance,
     resolve_sign_method,
     running_direction,
     shape_choice,
     sign_route,
+    size_measure,
     validate_flip,
+    validate_method_name,
     validate_registration,
     validate_sign_axes,
+    validate_values,
     warn_mixed_directions,
     warn_sign_choices,
 )
@@ -76,6 +81,37 @@ class DiskHarmonicAnalysis(
         Any positive integer is supported; ``2``/``3`` are the common
         planar/surface mappings and ``1`` corresponds to a scalar field on
         the disk.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes: moving the input by any element
+        of a listed group leaves the output unchanged. ``"translation"``,
+        ``"rotation"`` and ``"scale"`` move the surface in space;
+        ``"parameter_rotation"`` (a rotation of the disk, ``theta -> theta +
+        alpha``) and ``"parameter_reflection"`` (``theta -> -theta``) change
+        its parameterization and leave it in place. ``"reflection"`` is
+        reserved and raises ``NotImplementedError``.
+
+        ``"auto"`` lets the other arguments decide, as before
+        ``invariant_to`` existed. With their defaults, 2D data lose
+        translation, rotation, scale and ``"parameter_reflection"``, and 3D
+        surfaces translation, rotation and scale. In 3D,
+        ``"parameter_reflection"`` is removed only with
+        ``"parameter_rotation"``.
+
+        A tuple is removed exactly. ``registration`` runs only where a listed group
+        needs a method (``"rotation"`` and the parameter groups) and is
+        ignored otherwise. ``sign_method="auto"`` and the direction of the disk are
+        chosen to match the tuple: listing ``"parameter_rotation"`` with
+        ``"rotation"`` chooses ``sign_method="shape"``, and an explicit
+        ``sign_method`` must agree with the tuple. ``scale`` and ``reversal`` must keep
+        their defaults. ``()`` returns the raw coefficients,
+        ``("translation",)`` sets the constant term to 0, and
+        ``("translation", "scale")``, the pre-shape, which keeps the
+        orientation, also divides by the size that ``scale_method`` names
+        (``"centroid_size"`` by default); these three need no shape data and
+        apply to any ``n_dim``. Removing another group while keeping
+        ``"translation"`` raises ``NotImplementedError``. A tuple
+        that these settings cannot remove exactly raises ``ValueError``,
+        naming the sets they can remove.
     registration : {"auto", None, "first_order", "moment"}, default="auto"
         Shape-registration method (2D/3D shape data only; requires ``n_dim``
         in ``(2, 3)``). ``"auto"`` (default) registers 2D/3D shape data with
@@ -88,15 +124,16 @@ class DiskHarmonicAnalysis(
         Whether registration removes size or keeps it.
         Only used when ``registration != None``.
     scale_method : str or None, default=None
-        Size measure when ``scale=True``; one of ``"semi_major_axis"``,
-        ``"ellipse_area"``, ``"centroid_size"``, or ``None``. ``None`` resolves
-        to the method default: ``"ellipse_area"`` for ``"first_order"`` (all
-        dimensions), ``"centroid_size"`` for ``"moment"``.
-        ``"semi_major_axis"`` / ``"ellipse_area"`` require
-        ``registration="first_order"``; ``"centroid_size"`` requires
-        ``registration="moment"``.
-        ``"ellipse_area"`` raises ``ValueError`` for a sample whose
-        first-order ellipse is a segment, which has no area.
+        Size measure when the size is removed; one of ``"semi_major_axis"``,
+        ``"ellipse_area"``, ``"centroid_size"``, or ``None``, with any method
+        or without one. ``None`` resolves to the method default:
+        ``"ellipse_area"`` for ``"first_order"`` (all dimensions),
+        ``"centroid_size"`` for ``"moment"`` and without a method. The
+        first-order measures read the semi-axes of the first-order ellipse,
+        the area as its square root; ``"centroid_size"`` is the norm of the
+        non-constant coefficients. ``"ellipse_area"`` raises ``ValueError``
+        for a sample whose first-order ellipse is a segment, which has no
+        area.
     align_parameter : bool, default=True
         Whether ``"first_order"`` aligns the parameter domain (the disk phase
         and, in 2D, the direction of the disk) as well as the codomain.
@@ -280,6 +317,7 @@ class DiskHarmonicAnalysis(
         n_jobs=None,
         verbose=0,
         *,
+        invariant_to="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
@@ -287,6 +325,7 @@ class DiskHarmonicAnalysis(
     ):
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
+        self.invariant_to = invariant_to
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -300,23 +339,25 @@ class DiskHarmonicAnalysis(
         self.n_jobs = n_jobs
         self.verbose = verbose
 
+    def _invariance(self):
+        """Resolve the settings with ``invariant_to`` (:func:`_dha_invariance`)."""
+        return _dha_invariance(self, self.registration, self.n_harmonics)
+
     def _resolve_method(self):
-        """Resolve ``"auto"`` to a concrete method (:func:`_resolve_dha_method`)."""
-        return _resolve_dha_method(self.registration, self.n_dim, self.n_harmonics)
+        """The method the kernel runs, ``"auto"`` and ``invariant_to`` resolved."""
+        return self._invariance().method
 
     def _validate_registration(self):
         """Validate registration settings (raises on invalid combinations)."""
-        _validate_dha_registration(self, self._resolve_method())
+        _validate_dha_registration(self, self._invariance())
 
     def _register(self, coef_flat):
         """Apply the configured registration to one flat coefficient vector.
 
         Returns the registered vector and the sample's :class:`SampleRecord`
-        (:func:`_register_dha_coef`).
+        (:func:`_register_dha`).
         """
-        return _register_dha_coef(
-            coef_flat, self._resolve_method(), **_dha_settings(self)
-        )
+        return _register_dha(coef_flat, self._invariance(), self)
 
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
@@ -449,9 +490,7 @@ class DiskHarmonicAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
-        _warn_dha_records(
-            [record for _, record in results], self, self._resolve_method()
-        )
+        _warn_dha_records([record for _, record in results], self, self._invariance())
         return X_transformed
 
     def get_feature_names_out(
@@ -570,23 +609,21 @@ class _DiskHarmonicRegistration(_BaseHarmonicRegistration):
     ``n_dim * (n_harmonics + 1) ** 2``.
     """
 
-    def _resolve_method(self, l_max=None):
-        """Resolve ``"auto"``; ``l_max`` defaults to the one inferred in ``fit``."""
+    def _invariance(self, l_max=None):
+        """Resolve the settings; ``l_max`` defaults to the one inferred in ``fit``."""
         if l_max is None:
             l_max = self._l_max
-        return _resolve_dha_method(self.method, self.n_dim, l_max)
+        return _dha_invariance(self, self.method, l_max)
 
     def _validate(self):
-        _validate_dha_registration(self, self._resolved_method)
+        _validate_dha_registration(self, self._resolved)
 
     def _register_single(self, coef_flat):
         """Register one flat vector; return it with its :class:`SampleRecord`."""
-        return _register_dha_coef(
-            coef_flat, self._resolved_method, **_dha_settings(self)
-        )
+        return _register_dha(coef_flat, self._resolved, self)
 
     def _warn_records(self, records):
-        _warn_dha_records(records, self, self._resolved_method)
+        _warn_dha_records(records, self, self._resolved)
 
 
 ###########################################################
@@ -695,8 +732,10 @@ def _axis_prefixes(n_dim: int) -> list[str]:
     return [f"c{d}" for d in range(n_dim)]
 
 
-# Size measures permitted per registration method (DHA = ellipse-based:
-# the first-order disk patch is an in-plane ellipse, like EFA).
+# Size measures of DHA (ellipse-based: the first-order disk patch is an
+# in-plane ellipse, like EFA). Each method divides by its own measures in its
+# kernel; any other measure is applied after it (_register_dha).
+_SCALE_METHODS = {None, "semi_major_axis", "ellipse_area", "centroid_size"}
 _SCALE_METHODS_BY_REGISTRATION = {
     "first_order": {None, "semi_major_axis", "ellipse_area"},
     "moment": {None, "centroid_size"},
@@ -714,54 +753,120 @@ def _resolve_dha_method(method, n_dim, n_max):
     return method
 
 
-def _dha_settings(est):
-    """The registration settings of ``est`` that :func:`_register_dha_coef` reads."""
-    return dict(
-        n_dim=est.n_dim,
-        scale=est.scale,
-        scale_method=est.scale_method,
-        align_parameter=est.align_parameter,
-        reversal=est.reversal,
+def _dha_invariance(est, method, n_max):
+    """Resolve ``est.invariant_to`` with its other settings.
+
+    ``method`` is the requested method (``registration`` or ``method``) and
+    ``n_max`` the degree ``"auto"`` reads. The values are checked first, in
+    the order :func:`validate_registration` checks them.
+    """
+    validate_method_name(method, allow_auto=True)
+    validate_values(
         sign_method=est.sign_method,
         sign_axes=est.sign_axes,
         flip=est.flip,
+        reversal=est.reversal,
+        n_dim=est.n_dim,
+    )
+    return resolve_invariance(
+        est.invariant_to,
+        domain="disk",
+        n_dim=est.n_dim,
+        method=method,
+        auto_method=_resolve_dha_method("auto", est.n_dim, n_max),
+        scale=est.scale,
+        align_parameter=est.align_parameter,
+        reversal=est.reversal,
+        sign_method=est.sign_method,
+        first_order_keeps_scale=True,
     )
 
 
-def _validate_dha_registration(est, method):
-    """Validate the registration settings of ``est`` for the resolved ``method``."""
+def _validate_dha_registration(est, invariance):
+    """Validate the registration settings of ``est`` as ``invariance`` resolved them."""
     validate_registration(
-        method,
+        invariance.method,
         est.scale_method,
-        _SCALE_METHODS_BY_REGISTRATION,
+        {"first_order": _SCALE_METHODS, "moment": _SCALE_METHODS},
         n_dim=est.n_dim,
         return_transform=est.return_transform,
         allow_first_order=True,
         reflect=est.reflect,
-        sign_method=est.sign_method,
+        sign_method=invariance.sign_method,
         sign_axes=est.sign_axes,
         align_parameter=est.align_parameter,
         flip=est.flip,
-        normal_axis_kept=est.n_dim == 3 and est.reversal != "align",
-        reversal=est.reversal,
+        normal_axis_kept=est.n_dim == 3 and invariance.reversal != "align",
+        reversal=invariance.reversal,
         allow_reversal=True,
     )
+    if "scale" in invariance.removed and est.scale_method not in _SCALE_METHODS:
+        raise ValueError(
+            f"scale_method must be one of {sorted(map(str, _SCALE_METHODS))}, "
+            f"got {est.scale_method!r}."
+        )
 
 
-def _warn_dha_records(records, est, method):
+def _register_dha(coef_flat, invariance, est):
+    """Register one flat DHA coefficient vector as ``invariance`` resolved it.
+
+    Without a method, translation and scale are removed by centring and
+    dividing by the size. A method divides by the size measures of its own
+    in its kernel (:func:`_register_dha_coef`); for any other measure it
+    keeps the size, and the result is divided by the measure of the input.
+    """
+    n_dim = est.n_dim
+    mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, -1)
+    method = invariance.method
+    if method is None:
+        if not invariance.removed:
+            return coef_flat, SampleRecord()
+        size = (
+            _dha_size(mat, est.scale_method or "centroid_size")
+            if invariance.scale
+            else 1.0
+        )
+        return remove_without_method(mat, invariance.removed, size), SampleRecord()
+    own = est.scale_method in _SCALE_METHODS_BY_REGISTRATION[method]
+    out, record = _register_dha_coef(
+        coef_flat,
+        method,
+        n_dim=n_dim,
+        scale=invariance.scale and own,
+        scale_method=est.scale_method if own else None,
+        align_parameter=est.align_parameter,
+        reversal=invariance.reversal,
+        sign_method=invariance.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+    )
+    if invariance.scale and not own:
+        out = out / _dha_size(mat, est.scale_method)
+    return out, record
+
+
+def _dha_size(mat, scale_method):
+    """The size that ``scale_method`` names, of DHA coefficients."""
+    block = _first_order_block(mat) if mat.shape[1] > 3 else np.zeros((mat.shape[0], 2))
+    return size_measure(mat, block, scale_method)
+
+
+def _warn_dha_records(records, est, invariance):
     """Warn once per batch about what registration read from the samples."""
     if (
         est.n_dim == 2
-        and method == "first_order"
-        and (not est.align_parameter or est.reversal == "never")
+        and invariance.method == "first_order"
+        and (not est.align_parameter or invariance.reversal == "never")
     ):
+        if not est.align_parameter:
+            setting = "align_parameter=False"
+        elif est.reversal == "never":
+            setting = "reversal='never'"
+        else:
+            setting = "invariant_to without 'parameter_reflection'"
         warn_mixed_directions(
             records,
-            setting=(
-                "align_parameter=False"
-                if not est.align_parameter
-                else "reversal='never'"
-            ),
+            setting=setting,
             remedy=(
                 "Mirror the specimens that are mirror images, then reverse "
                 "the clockwise disk parameterizations (theta -> -theta)."
@@ -769,7 +874,7 @@ def _warn_dha_records(records, est, method):
         )
     warn_sign_choices(
         records,
-        sign_method=resolve_sign_method(method, est.sign_method),
+        sign_method=resolve_sign_method(invariance.method, invariance.sign_method),
     )
 
 

@@ -3481,12 +3481,22 @@ class TestEllipticFourierRegistration:
         assert df.shape == (2, 4 * (5 + 1) + 2)
         assert list(df.columns) == list(efa.get_feature_names_out())
 
-    def test_invalid_scale_method_for_moment(self):
+    def test_a_measure_of_another_basis_raises(self):
         efa = EllipticFourierAnalysis(
             n_harmonics=4,
             n_dim=2,
             registration="moment",
-            scale_method="semi_major_axis",
+            scale_method="ellipsoid_volume",
+        )
+        with pytest.raises(ValueError, match="scale_method must be one of"):
+            efa.fit_transform([_make_ellipse(t_num=80)])
+
+    def test_return_transform_reports_the_measures_of_first_order_only(self):
+        efa = EllipticFourierAnalysis(
+            n_harmonics=4,
+            n_dim=2,
+            scale_method="centroid_size",
+            return_transform=True,
         )
         with pytest.raises(ValueError, match="not valid for"):
             efa.fit_transform([_make_ellipse(t_num=80)])
