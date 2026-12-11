@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.13.0](https://github.com/noshita/ktch/compare/v0.12.0...v0.13.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **landmark:** GeneralizedProcrustesAnalysis with curves and scaling=False now raises NotImplementedError, where it ignored curves without notice.
+
+### Features
+
+* **landmark:** 💥 slide surface semilandmarks on 3D specimens ([99f152b](https://github.com/noshita/ktch/commit/99f152b0850508fa4b63af4a6d7b333d1d522560))
+
+
+### Code Refactoring
+
+* **harmonic:** ♻️ move DHA registration onto _BaseRegistration ([8255f6f](https://github.com/noshita/ktch/commit/8255f6f1638402d6704565455b4096421abeb20a))
+* **harmonic:** ♻️ move EFA registration onto _BaseRegistration ([f839fbb](https://github.com/noshita/ktch/commit/f839fbba3a56f5c6125b44a72bf55fcf6fee0750))
+
 ## [0.12.0](https://github.com/noshita/ktch/compare/v0.11.1...v0.12.0) (2026-12-04)
 
 
