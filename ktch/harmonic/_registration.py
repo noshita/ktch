@@ -1646,7 +1646,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
     ``_register_single`` hook. Subclasses supply how the input is interpreted
     (``_setup``), how settings are validated (``_validate``), how ``method`` is
     resolved (``_resolve_method``), and the per-sample kernel
-    (``_register_single``).
+    (``_register_single``); ``_warn_records`` adds warnings over the batch.
 
     Registration is a per-sample canonicalization: it removes nuisance
     similarity transforms of the codomain (translation, rotation, scale) and
@@ -1745,6 +1745,13 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         """
         raise NotImplementedError
 
+    def _warn_records(self, records):
+        """Warn once per batch from the samples' records (subclass hook)."""
+        warn_sign_choices(
+            records,
+            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
+        )
+
     # -- scikit-learn API -------------------------------------------------
     def fit(self, X, y=None):
         """Validate settings and record the input shape.
@@ -1783,10 +1790,7 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
             delayed(call_for_sample)(i, self._register_single, row)
             for i, row in enumerate(X)
         )
-        warn_sign_choices(
-            [record for _, record in results],
-            sign_method=resolve_sign_method(self._resolve_method(), self.sign_method),
-        )
+        self._warn_records([record for _, record in results])
         return np.stack([coef for coef, _ in results])
 
 

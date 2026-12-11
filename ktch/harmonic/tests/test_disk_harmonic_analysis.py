@@ -5,7 +5,11 @@ import warnings
 
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose, assert_array_almost_equal
+from numpy.testing import (
+    assert_allclose,
+    assert_array_almost_equal,
+    assert_array_equal,
+)
 
 from ktch.harmonic._disk_harmonic_analysis import (
     DiskHarmonicAnalysis,
@@ -13,6 +17,7 @@ from ktch.harmonic._disk_harmonic_analysis import (
     _complex_to_real_coef,
     _cvt_dha_coef_to_list,
     _disk_harm_basis_matrix,
+    _DiskHarmonicRegistration,
     _first_order_frame,
     _real_to_complex_coef,
     disk_harm,
@@ -1512,3 +1517,162 @@ class TestDHASegmentFirstOrder:
         expected = out.copy()
         expected[:, negative_m] *= -1
         assert_allclose(rev, expected, atol=1e-10)
+
+
+#
+#   Registration as a step of its own
+#
+
+
+def _outcome(fn):
+    """Output or error, with the warnings issued, of ``fn()``."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            result = fn()
+        except (ValueError, NotImplementedError) as err:
+            result = err
+    return result, [(w.category, str(w.message)) for w in caught]
+
+
+class TestDHARegistrationStep:
+    """``_DiskHarmonicRegistration`` repeats the descriptor's registration."""
+
+    N_MAX = 4
+
+    def _surfaces(self, n_dim):
+        samples = [
+            _generate_synthetic_surface(self.N_MAX, 300, n_dim, seed=s)
+            for s in (41, 42, 43)
+        ]
+        X = [x for x, _, _ in samples]
+        r_theta = [rt for _, rt, _ in samples]
+        # One parameterization is reversed: in 2D the samples then run in
+        # both directions.
+        r_theta[1] = r_theta[1] * np.array([1.0, -1.0])
+        return X, r_theta
+
+    def _compare(self, X, r_theta, method, kw):
+        """Assert the split path equals the descriptor; return the descriptor's."""
+        raw = DiskHarmonicAnalysis(
+            n_harmonics=self.N_MAX, n_dim=kw["n_dim"], registration=None
+        ).fit_transform(X, r_theta=r_theta)
+        fused, fused_warnings = _outcome(
+            lambda: DiskHarmonicAnalysis(
+                n_harmonics=self.N_MAX, registration=method, **kw
+            ).fit_transform(X, r_theta=r_theta)
+        )
+        split, split_warnings = _outcome(
+            lambda: _DiskHarmonicRegistration(method=method, **kw).fit_transform(raw)
+        )
+        if isinstance(fused, Exception):
+            assert type(split) is type(fused)
+            assert str(split) == str(fused)
+        else:
+            assert_array_equal(split, fused)
+        assert split_warnings == fused_warnings
+        return fused, fused_warnings
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("method", ["auto", None, "first_order", "moment"])
+    @pytest.mark.parametrize("align_parameter", [True, False])
+    @pytest.mark.parametrize("reversal", ["auto", "never", "align"])
+    @pytest.mark.parametrize("sign_method", ["auto", "parameter", "codomain", "shape"])
+    @pytest.mark.parametrize("scale_method", [None, "semi_major_axis"])
+    def test_descriptor_is_descriptor_then_registration(
+        self, n_dim, method, align_parameter, reversal, sign_method, scale_method
+    ):
+        X, r_theta = self._surfaces(n_dim)
+        self._compare(
+            X,
+            r_theta,
+            method,
+            dict(
+                n_dim=n_dim,
+                align_parameter=align_parameter,
+                reversal=reversal,
+                sign_method=sign_method,
+                scale_method=scale_method,
+            ),
+        )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize(
+        "method, settings",
+        [
+            ("first_order", {"scale": False}),
+            ("first_order", {"scale_method": "ellipse_area"}),
+            ("moment", {"scale": False}),
+            ("moment", {"scale_method": "centroid_size"}),
+            ("first_order", {"sign_method": "shape", "sign_axes": (1, 0)}),
+            ("moment", {"sign_axes": (1, 0)}),
+            ("first_order", {"flip": "half turn"}),
+            ("first_order", {"flip": "half turn", "reversal": "align"}),
+            ("moment", {"flip": "half turn"}),
+        ],
+    )
+    def test_settings_outside_the_grid(self, n_dim, method, settings):
+        if settings.get("flip") == "half turn":
+            settings = {**settings, "flip": (-1.0, -1.0, 1.0)[:n_dim]}
+        X, r_theta = self._surfaces(n_dim)
+        fused, _ = self._compare(X, r_theta, method, {"n_dim": n_dim, **settings})
+        assert not isinstance(fused, Exception)
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("method", ["first_order", "moment"])
+    def test_tie_warnings(self, n_dim, method):
+        # Only the n <= 1 modes: the half turn maps each surface onto itself,
+        # and its skewness cannot choose the end of an axis.
+        rng = np.random.default_rng(44)
+        X, r_theta = [], []
+        for _ in range(3):
+            coef = np.zeros(((self.N_MAX + 1) ** 2, n_dim))
+            coef[1] = rng.standard_normal(n_dim)
+            coef[3] = rng.standard_normal(n_dim)
+            r = np.sqrt(rng.uniform(0, 1, 300))
+            theta = rng.uniform(0, 2 * np.pi, 300)
+            X.append(_disk_harm_basis_matrix(self.N_MAX, r, theta) @ coef)
+            r_theta.append(np.column_stack([r, theta]))
+        _, fused_warnings = self._compare(
+            X, r_theta, method, {"n_dim": n_dim, "sign_method": "shape"}
+        )
+        assert fused_warnings
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_a_sample_error_names_the_same_sample(self, n_dim):
+        X, r_theta = self._surfaces(n_dim)
+        r, theta = r_theta[2].T
+        coef = np.random.default_rng(45).standard_normal(((self.N_MAX + 1) ** 2, n_dim))
+        coef[:4] = 0.0  # no first-order modes
+        X[2] = _disk_harm_basis_matrix(self.N_MAX, r, theta) @ coef
+        fused, _ = self._compare(X, r_theta, "first_order", {"n_dim": n_dim})
+        assert isinstance(fused, ValueError)
+        assert str(fused).startswith("Sample 2: ")
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("method", ["first_order", "moment"])
+    def test_idempotent(self, n_dim, method):
+        X, r_theta = self._surfaces(n_dim)
+        raw = DiskHarmonicAnalysis(
+            n_harmonics=self.N_MAX, n_dim=n_dim, registration=None
+        ).fit_transform(X, r_theta=r_theta)
+        reg = _DiskHarmonicRegistration(n_dim=n_dim, method=method)
+        once = reg.fit_transform(raw)
+        assert_allclose(reg.fit_transform(once), once, atol=1e-12)
+
+    def test_infers_n_harmonics_from_the_width(self):
+        reg = _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 25)))
+        assert reg._l_max == 4
+        assert reg._resolved_method == "first_order"
+        # "auto" leaves the input as it is without the n=1 modes or a 2D/3D
+        # codomain.
+        assert (
+            _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3)))._resolved_method
+            is None
+        )
+        assert (
+            _DiskHarmonicRegistration(n_dim=1).fit(np.ones((2, 25)))._resolved_method
+            is None
+        )
+        with pytest.raises(ValueError, match="perfect square"):
+            _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 24)))

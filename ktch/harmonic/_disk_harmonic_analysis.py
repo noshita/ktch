@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from functools import lru_cache
 
@@ -36,6 +37,7 @@ from ._registration import (
     _DEGREE1_RATIO_TOL,
     _SIGN_TOL,
     SampleRecord,
+    _BaseHarmonicRegistration,
     call_for_sample,
     check_coefficients,
     choose_candidate,
@@ -265,13 +267,6 @@ class DiskHarmonicAnalysis(
 
     """
 
-    # Size measures permitted per registration method (DHA = ellipse-based:
-    # the first-order disk patch is an in-plane ellipse, like EFA).
-    _SCALE_METHODS_BY_REGISTRATION = {
-        "first_order": {None, "semi_major_axis", "ellipse_area"},
-        "moment": {None, "centroid_size"},
-    }
-
     def __init__(
         self,
         n_harmonics=10,
@@ -306,209 +301,22 @@ class DiskHarmonicAnalysis(
         self.verbose = verbose
 
     def _resolve_method(self):
-        """Resolve ``"auto"`` to a concrete method: ``"first_order"`` for 2D/3D
-        shape data with at least the n=1 modes, ``None`` otherwise.
-        """
-        if self.registration == "auto":
-            if self.n_dim in (2, 3) and self.n_harmonics >= 1:
-                return "first_order"
-            return None
-        return self.registration
+        """Resolve ``"auto"`` to a concrete method (:func:`_resolve_dha_method`)."""
+        return _resolve_dha_method(self.registration, self.n_dim, self.n_harmonics)
 
     def _validate_registration(self):
         """Validate registration settings (raises on invalid combinations)."""
-        method = self._resolve_method()
-        validate_registration(
-            method,
-            self.scale_method,
-            self._SCALE_METHODS_BY_REGISTRATION,
-            n_dim=self.n_dim,
-            return_transform=self.return_transform,
-            allow_first_order=True,
-            reflect=self.reflect,
-            sign_method=self.sign_method,
-            sign_axes=self.sign_axes,
-            align_parameter=self.align_parameter,
-            flip=self.flip,
-            normal_axis_kept=self.n_dim == 3 and self.reversal != "align",
-            reversal=self.reversal,
-            allow_reversal=True,
-        )
+        _validate_dha_registration(self, self._resolve_method())
 
     def _register(self, coef_flat):
         """Apply the configured registration to one flat coefficient vector.
 
-        Returns
-        -------
-        coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
-            Registered flat coefficients.
-        record : SampleRecord
-            What the registration read from the sample.
+        Returns the registered vector and the sample's :class:`SampleRecord`
+        (:func:`_register_dha_coef`).
         """
-        method = self._resolve_method()
-        if method is None:
-            return coef_flat, SampleRecord()
-        if method == "moment":
-            mat = np.asarray(coef_flat, dtype=float).reshape(self.n_dim, -1)
-            return moment_register(
-                coef_flat,
-                self.n_dim,
-                scale=self.scale,
-                sign_method=self.sign_method,
-                first_order_block=(
-                    _first_order_block(mat) if self.n_harmonics >= 1 else None
-                ),
-                flip=validate_flip(self.flip, method, n_dim=self.n_dim),
-                sign_axes=validate_sign_axes(self.sign_axes, method, n_dim=self.n_dim),
-                sample_shape=_dha_shape_chunks,
-            )
-        if method == "first_order":
-            return self._first_order_register(coef_flat)
-        # reserved methods are rejected by _validate_registration.
-        raise NotImplementedError(f"registration='{method}' is not implemented yet.")
-
-    def _first_order_register(self, coef_flat):
-        """first_order registration of a flat DHA coefficient vector (2D/3D).
-
-        The first-order disk patch is an in-plane ellipse carried by the
-        ``(n=1, m=±1)`` angular modes (``m=+1`` cosine, ``m=-1`` sine).
-        With ``align_parameter=True`` its ellipse geometry gives the codomain
-        rotation ``Omega`` (A) and disk phase ``phi`` (B); the same transform
-        is applied to every mode. With ``align_parameter=False`` the disk is
-        kept and the codomain is rotated by the polar factor of the
-        first-order block (:func:`first_order_polar_frame`).
-
-        Returns
-        -------
-        coef : ndarray of shape (n_dim * (n_harmonics+1)**2,)
-            Registered flat coefficients.
-        record : SampleRecord
-            The running direction of a 2D input, and how ``sign_method``
-            chose the end of the major axis.
-        """
-        n_dim = self.n_dim
-        n_max = self.n_harmonics
-        if n_max < 1:
-            raise ValueError(
-                "registration='first_order' requires n_harmonics >= 1 "
-                "(needs the n=1 modes)."
-            )
-
-        n_coeffs = (n_max + 1) ** 2
-        mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, n_coeffs)
-
-        def _idx(n, m):
-            return n * n + n + m
-
-        m1 = _first_order_block(mat)
-        direction = running_direction(m1) if n_dim == 2 else 0
-
-        if not self.align_parameter:
-            rotation, sigma = first_order_polar_frame(
-                m1, size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1))
-            )
-            s = self._first_order_scale(sigma[0], sigma[1])
-            out = (rotation @ mat) / s
-            out[:, _idx(0, 0)] = 0.0  # translation
-            return out.ravel(), SampleRecord(direction=direction)
-
-        omega_inv, theta0, a, b = _first_order_frame(
-            mat[:, _idx(1, 1)],
-            mat[:, _idx(1, -1)],
-            size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1)),
+        return _register_dha_coef(
+            coef_flat, self._resolve_method(), **_dha_settings(self)
         )
-        if omega_inv is None:
-            raise ValueError(
-                "Degenerate first-order ellipse (negligible against the "
-                "higher-order modes); cannot register. Use "
-                "registration='moment' or None."
-            )
-
-        s = self._first_order_scale(a, b)
-
-        def _apply(omega_inv, theta0):
-            out = np.zeros_like(mat)
-            for n in range(n_max + 1):
-                out[:, _idx(n, 0)] = (omega_inv @ mat[:, _idx(n, 0)]) / s
-                for mm in range(1, n + 1):
-                    c_nm = np.column_stack([mat[:, _idx(n, mm)], mat[:, _idx(n, -mm)]])
-                    r_phase = rotation_matrix_2d(mm * theta0)
-                    c_norm = (omega_inv @ c_nm @ r_phase) / s
-                    out[:, _idx(n, mm)] = c_norm[:, 0]
-                    out[:, _idx(n, -mm)] = c_norm[:, 1]
-            return out
-
-        # The residual group of the first-order modes: the identity and the
-        # half turn (codomain -I in 2D, the half turn about the normal in 3D,
-        # with the disk turned by pi), which takes the other end of the major
-        # axis, and in 3D with reversal="align" the two that turn the surface
-        # over (the disk reversed).
-        patterns = residual_patterns(n_dim, reversal=self.reversal == "align")
-        scores = {
-            "parameter": parameter_scores(theta0, patterns),
-            "codomain": [np.trace(np.diag(g) @ omega_inv) for g in patterns],
-        }
-        sign_method = resolve_sign_method("first_order", self.sign_method)
-        if sign_method == "shape":
-            first = _apply(omega_inv, theta0)
-            scores["shape"] = shape_choice(
-                lambda refine: _dha_shape_chunks(first, refine),
-                patterns,
-                tol=_SIGN_TOL,
-                axes=validate_sign_axes(
-                    self.sign_axes,
-                    "first_order",
-                    n_dim=n_dim,
-                    normal_axis_kept=self.reversal != "align",
-                ),
-            )
-        choice = choose_candidate(scores, sign_route(sign_method))
-        # The element, the choice's and then the explicit one's: codomain
-        # signs, the disk turned by pi, and the disk reversed (theta ->
-        # -theta).
-        element = patterns[choice.index]
-        flip = validate_flip(self.flip, "first_order", n_dim=n_dim)
-        if flip is not None:
-            element = element * np.asarray(flip, dtype=float)
-        shift, reverse = flip_parts(element)
-        if choice.index or flip is not None:
-            omega_inv = np.diag(element) @ omega_inv
-            if shift:
-                theta0 = theta0 + np.pi
-
-        out = _apply(omega_inv, theta0)
-
-        if reverse:
-            for n in range(1, n_max + 1):
-                for mm in range(1, n + 1):
-                    out[:, _idx(n, -mm)] *= -1
-
-        # Translation: drop the constant mode.
-        out[:, _idx(0, 0)] = 0.0
-
-        # Direction correction (2D only): canonicalize the disk traversal
-        # direction by the sign of the registered first-order sine
-        # (y-component), unless reversal="never". In 3D that sign is never
-        # negative when the frame's second axis is the semi-minor axis vector,
-        # and only rounding when a segment-like first order completes that
-        # axis from a coordinate axis; the disk orientation is kept.
-        if n_dim == 2 and out[1, _idx(1, -1)] < 0 and self.reversal != "never":
-            for n in range(1, n_max + 1):
-                for mm in range(1, n + 1):
-                    out[:, _idx(n, -mm)] *= -1
-
-        return out.ravel(), SampleRecord(direction=direction, sign=choice)
-
-    def _first_order_scale(self, a, b):
-        """The first_order size divisor from the semi-axes ``a >= b``."""
-        if not self.scale:
-            return 1.0
-        scale_method = self.scale_method or "ellipse_area"
-        if scale_method == "semi_major_axis":
-            return a
-        if b <= _DEGREE1_RATIO_TOL * a:
-            raise ValueError(_zero_area_message(b / a))
-        return np.sqrt(np.pi * a * b)  # "ellipse_area"
 
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
@@ -641,31 +449,9 @@ class DiskHarmonicAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
-        records = [record for _, record in results]
-        method = self._resolve_method()
-
-        if (
-            n_dim == 2
-            and method == "first_order"
-            and (not self.align_parameter or self.reversal == "never")
-        ):
-            warn_mixed_directions(
-                records,
-                setting=(
-                    "align_parameter=False"
-                    if not self.align_parameter
-                    else "reversal='never'"
-                ),
-                remedy=(
-                    "Mirror the specimens that are mirror images, then reverse "
-                    "the clockwise disk parameterizations (theta -> -theta)."
-                ),
-            )
-        warn_sign_choices(
-            records,
-            sign_method=resolve_sign_method(method, self.sign_method),
+        _warn_dha_records(
+            [record for _, record in results], self, self._resolve_method()
         )
-
         return X_transformed
 
     def get_feature_names_out(
@@ -772,6 +558,37 @@ class DiskHarmonicAnalysis(
         return np.moveaxis(X_coords, 1, -1)
 
 
+class _DiskHarmonicRegistration(_BaseHarmonicRegistration):
+    """Registration of flat DHA coefficient vectors.
+
+    The registration that :class:`DiskHarmonicAnalysis` applies, as a step of
+    its own: ``DiskHarmonicAnalysis(registration=m, **kw)`` gives the output of
+    ``DiskHarmonicAnalysis(registration=None)`` followed by this class with
+    ``method=m`` and the same ``kw``. The parameters are those of
+    :class:`DiskHarmonicAnalysis`, with ``method`` for ``registration``;
+    ``n_harmonics`` is inferred from the input width,
+    ``n_dim * (n_harmonics + 1) ** 2``.
+    """
+
+    def _resolve_method(self, l_max=None):
+        """Resolve ``"auto"``; ``l_max`` defaults to the one inferred in ``fit``."""
+        if l_max is None:
+            l_max = self._l_max
+        return _resolve_dha_method(self.method, self.n_dim, l_max)
+
+    def _validate(self):
+        _validate_dha_registration(self, self._resolved_method)
+
+    def _register_single(self, coef_flat):
+        """Register one flat vector; return it with its :class:`SampleRecord`."""
+        return _register_dha_coef(
+            coef_flat, self._resolved_method, **_dha_settings(self)
+        )
+
+    def _warn_records(self, records):
+        _warn_dha_records(records, self, self._resolved_method)
+
+
 ###########################################################
 #
 #   Public utility functions
@@ -876,6 +693,294 @@ def _axis_prefixes(n_dim: int) -> list[str]:
     if n_dim <= len(base):
         return base[:n_dim]
     return [f"c{d}" for d in range(n_dim)]
+
+
+# Size measures permitted per registration method (DHA = ellipse-based:
+# the first-order disk patch is an in-plane ellipse, like EFA).
+_SCALE_METHODS_BY_REGISTRATION = {
+    "first_order": {None, "semi_major_axis", "ellipse_area"},
+    "moment": {None, "centroid_size"},
+}
+
+
+def _resolve_dha_method(method, n_dim, n_max):
+    """Resolve ``"auto"`` to a concrete method: ``"first_order"`` for 2D/3D
+    shape data with at least the n=1 modes, ``None`` otherwise.
+    """
+    if method == "auto":
+        if n_dim in (2, 3) and n_max >= 1:
+            return "first_order"
+        return None
+    return method
+
+
+def _dha_settings(est):
+    """The registration settings of ``est`` that :func:`_register_dha_coef` reads."""
+    return dict(
+        n_dim=est.n_dim,
+        scale=est.scale,
+        scale_method=est.scale_method,
+        align_parameter=est.align_parameter,
+        reversal=est.reversal,
+        sign_method=est.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+    )
+
+
+def _validate_dha_registration(est, method):
+    """Validate the registration settings of ``est`` for the resolved ``method``."""
+    validate_registration(
+        method,
+        est.scale_method,
+        _SCALE_METHODS_BY_REGISTRATION,
+        n_dim=est.n_dim,
+        return_transform=est.return_transform,
+        allow_first_order=True,
+        reflect=est.reflect,
+        sign_method=est.sign_method,
+        sign_axes=est.sign_axes,
+        align_parameter=est.align_parameter,
+        flip=est.flip,
+        normal_axis_kept=est.n_dim == 3 and est.reversal != "align",
+        reversal=est.reversal,
+        allow_reversal=True,
+    )
+
+
+def _warn_dha_records(records, est, method):
+    """Warn once per batch about what registration read from the samples."""
+    if (
+        est.n_dim == 2
+        and method == "first_order"
+        and (not est.align_parameter or est.reversal == "never")
+    ):
+        warn_mixed_directions(
+            records,
+            setting=(
+                "align_parameter=False"
+                if not est.align_parameter
+                else "reversal='never'"
+            ),
+            remedy=(
+                "Mirror the specimens that are mirror images, then reverse "
+                "the clockwise disk parameterizations (theta -> -theta)."
+            ),
+        )
+    warn_sign_choices(
+        records,
+        sign_method=resolve_sign_method(method, est.sign_method),
+    )
+
+
+def _register_dha_coef(
+    coef_flat,
+    method,
+    *,
+    n_dim,
+    scale,
+    scale_method,
+    align_parameter,
+    reversal,
+    sign_method,
+    sign_axes,
+    flip,
+):
+    """Register one flat DHA coefficient vector with the resolved ``method``.
+
+    The kernel of :class:`DiskHarmonicAnalysis` and
+    :class:`_DiskHarmonicRegistration`.
+
+    Returns
+    -------
+    coef : ndarray of shape (n_dim * (n_max + 1)**2,)
+        Registered flat coefficients.
+    record : SampleRecord
+        What the registration read from the sample.
+    """
+    if method is None:
+        return coef_flat, SampleRecord()
+    mat = np.asarray(coef_flat, dtype=float).reshape(n_dim, -1)
+    n_max = math.isqrt(mat.shape[1]) - 1
+    if method == "moment":
+        return moment_register(
+            coef_flat,
+            n_dim,
+            scale=scale,
+            sign_method=sign_method,
+            first_order_block=_first_order_block(mat) if n_max >= 1 else None,
+            flip=validate_flip(flip, method, n_dim=n_dim),
+            sign_axes=validate_sign_axes(sign_axes, method, n_dim=n_dim),
+            sample_shape=_dha_shape_chunks,
+        )
+    if method == "first_order":
+        return _first_order_register_dha(
+            mat,
+            n_max,
+            n_dim=n_dim,
+            scale=scale,
+            scale_method=scale_method,
+            align_parameter=align_parameter,
+            reversal=reversal,
+            sign_method=sign_method,
+            sign_axes=sign_axes,
+            flip=flip,
+        )
+    # reserved methods are rejected by _validate_dha_registration.
+    raise NotImplementedError(f"registration='{method}' is not implemented yet.")
+
+
+def _first_order_register_dha(
+    mat,
+    n_max,
+    *,
+    n_dim,
+    scale,
+    scale_method,
+    align_parameter,
+    reversal,
+    sign_method,
+    sign_axes,
+    flip,
+):
+    """first_order registration of a flat DHA coefficient vector (2D/3D).
+
+    The first-order disk patch is an in-plane ellipse carried by the
+    ``(n=1, m=±1)`` angular modes (``m=+1`` cosine, ``m=-1`` sine).
+    With ``align_parameter=True`` its ellipse geometry gives the codomain
+    rotation ``Omega`` (A) and disk phase ``phi`` (B); the same transform
+    is applied to every mode. With ``align_parameter=False`` the disk is
+    kept and the codomain is rotated by the polar factor of the
+    first-order block (:func:`first_order_polar_frame`). ``mat`` holds the
+    coefficients as (n_dim, (n_max + 1)**2).
+
+    Returns
+    -------
+    coef : ndarray of shape (n_dim * (n_max + 1)**2,)
+        Registered flat coefficients.
+    record : SampleRecord
+        The running direction of a 2D input, and how ``sign_method``
+        chose the end of the major axis.
+    """
+    if n_max < 1:
+        raise ValueError(
+            "registration='first_order' requires n_harmonics >= 1 "
+            "(needs the n=1 modes)."
+        )
+
+    def _idx(n, m):
+        return n * n + n + m
+
+    m1 = _first_order_block(mat)
+    direction = running_direction(m1) if n_dim == 2 else 0
+
+    if not align_parameter:
+        rotation, sigma = first_order_polar_frame(
+            m1, size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1))
+        )
+        s = _dha_first_order_scale(sigma[0], sigma[1], scale, scale_method)
+        out = (rotation @ mat) / s
+        out[:, _idx(0, 0)] = 0.0  # translation
+        return out.ravel(), SampleRecord(direction=direction)
+
+    omega_inv, theta0, a, b = _first_order_frame(
+        mat[:, _idx(1, 1)],
+        mat[:, _idx(1, -1)],
+        size_tol=negligible_size(np.delete(mat, _idx(0, 0), axis=1)),
+    )
+    if omega_inv is None:
+        raise ValueError(
+            "Degenerate first-order ellipse (negligible against the "
+            "higher-order modes); cannot register. Use "
+            "registration='moment' or None."
+        )
+
+    s = _dha_first_order_scale(a, b, scale, scale_method)
+
+    def _apply(omega_inv, theta0):
+        out = np.zeros_like(mat)
+        for n in range(n_max + 1):
+            out[:, _idx(n, 0)] = (omega_inv @ mat[:, _idx(n, 0)]) / s
+            for mm in range(1, n + 1):
+                c_nm = np.column_stack([mat[:, _idx(n, mm)], mat[:, _idx(n, -mm)]])
+                r_phase = rotation_matrix_2d(mm * theta0)
+                c_norm = (omega_inv @ c_nm @ r_phase) / s
+                out[:, _idx(n, mm)] = c_norm[:, 0]
+                out[:, _idx(n, -mm)] = c_norm[:, 1]
+        return out
+
+    # The residual group of the first-order modes: the identity and the
+    # half turn (codomain -I in 2D, the half turn about the normal in 3D,
+    # with the disk turned by pi), which takes the other end of the major
+    # axis, and in 3D with reversal="align" the two that turn the surface
+    # over (the disk reversed).
+    patterns = residual_patterns(n_dim, reversal=reversal == "align")
+    scores = {
+        "parameter": parameter_scores(theta0, patterns),
+        "codomain": [np.trace(np.diag(g) @ omega_inv) for g in patterns],
+    }
+    sign_method = resolve_sign_method("first_order", sign_method)
+    if sign_method == "shape":
+        first = _apply(omega_inv, theta0)
+        scores["shape"] = shape_choice(
+            lambda refine: _dha_shape_chunks(first, refine),
+            patterns,
+            tol=_SIGN_TOL,
+            axes=validate_sign_axes(
+                sign_axes,
+                "first_order",
+                n_dim=n_dim,
+                normal_axis_kept=reversal != "align",
+            ),
+        )
+    choice = choose_candidate(scores, sign_route(sign_method))
+    # The element, the choice's and then the explicit one's: codomain
+    # signs, the disk turned by pi, and the disk reversed (theta ->
+    # -theta).
+    element = patterns[choice.index]
+    flip = validate_flip(flip, "first_order", n_dim=n_dim)
+    if flip is not None:
+        element = element * np.asarray(flip, dtype=float)
+    shift, reverse = flip_parts(element)
+    if choice.index or flip is not None:
+        omega_inv = np.diag(element) @ omega_inv
+        if shift:
+            theta0 = theta0 + np.pi
+
+    out = _apply(omega_inv, theta0)
+
+    if reverse:
+        for n in range(1, n_max + 1):
+            for mm in range(1, n + 1):
+                out[:, _idx(n, -mm)] *= -1
+
+    # Translation: drop the constant mode.
+    out[:, _idx(0, 0)] = 0.0
+
+    # Direction correction (2D only): canonicalize the disk traversal
+    # direction by the sign of the registered first-order sine
+    # (y-component), unless reversal="never". In 3D that sign is never
+    # negative when the frame's second axis is the semi-minor axis vector,
+    # and only rounding when a segment-like first order completes that
+    # axis from a coordinate axis; the disk orientation is kept.
+    if n_dim == 2 and out[1, _idx(1, -1)] < 0 and reversal != "never":
+        for n in range(1, n_max + 1):
+            for mm in range(1, n + 1):
+                out[:, _idx(n, -mm)] *= -1
+
+    return out.ravel(), SampleRecord(direction=direction, sign=choice)
+
+
+def _dha_first_order_scale(a, b, scale, scale_method):
+    """The first_order size divisor from the semi-axes ``a >= b``."""
+    if not scale:
+        return 1.0
+    scale_method = scale_method or "ellipse_area"
+    if scale_method == "semi_major_axis":
+        return a
+    if b <= _DEGREE1_RATIO_TOL * a:
+        raise ValueError(_zero_area_message(b / a))
+    return np.sqrt(np.pi * a * b)  # "ellipse_area"
 
 
 def _first_order_block(mat):
