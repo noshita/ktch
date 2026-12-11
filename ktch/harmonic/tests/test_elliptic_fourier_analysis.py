@@ -7,7 +7,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from numpy.testing import assert_array_almost_equal, assert_array_equal
+from numpy.testing import (
+    assert_allclose,
+    assert_array_almost_equal,
+    assert_array_equal,
+)
 from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
 
@@ -20,6 +24,8 @@ from ktch.harmonic import (
 from ktch.harmonic._elliptic_fourier_analysis import (
     _compute_ellipse_geometry_3d,
     _ellipse_frame_3d,
+    _EllipticFourierRegistration,
+    _normalize_efa_3d,
     rotation_matrix_3d_euler_zxz,
 )
 from ktch.harmonic._registration import SignChoice
@@ -717,10 +723,10 @@ def _make_circle(t_num=200, radius=1.0):
 
 
 class TestNormalize3d:
-    """Tests for EllipticFourierAnalysis._normalize_3d method."""
+    """Tests for _normalize_efa_3d."""
 
     def test_returns_correct_structure(self):
-        """_normalize_3d returns 12 values: 6 arrays, 5 floats, the sign choice."""
+        """_normalize_efa_3d returns 12 values: 6 arrays, 5 floats, the sign choice."""
         n_harmonics = 6
         X_coords, _ = _make_3d_outline(
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
@@ -731,7 +737,7 @@ class TestNormalize3d:
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        result = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        result = _normalize_efa_3d(an, bn, cn, dn, en, fn)
         assert len(result) == 12
         # First 6 are arrays of shape (n_harmonics+1,)
         for i in range(6):
@@ -757,8 +763,8 @@ class TestNormalize3d:
         coef = efa.fit_transform([X_coords], t=None)[0]
         an, bn, cn, dn, en, fn = coef.reshape(6, n_harmonics + 1)
 
-        A, B, C, D, E, F = efa._normalize_3d(an, bn, cn, dn, en, fn)[:6]
-        reversed_out = efa._normalize_3d(an, -bn, cn, -dn, en, -fn)[:6]
+        A, B, C, D, E, F = _normalize_efa_3d(an, bn, cn, dn, en, fn)[:6]
+        reversed_out = _normalize_efa_3d(an, -bn, cn, -dn, en, -fn)[:6]
         expected = (A, -B, -C, D, -E, F)
         for got, exp in zip(reversed_out, expected):
             np.testing.assert_allclose(got[1:], exp[1:], atol=1e-10)
@@ -776,9 +782,8 @@ class TestNormalize3d:
         k[:, 1] *= 3
         k[[1, 3, 5], 1] = 0.7 * k[[0, 2, 4], 1]
         an, bn, cn, dn, en, fn = k
-        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=6, norm=False)
-        out = efa._normalize_3d(an, bn, cn, dn, en, fn, scale_method="semi_major_axis")
-        rev = efa._normalize_3d(
+        out = _normalize_efa_3d(an, bn, cn, dn, en, fn, scale_method="semi_major_axis")
+        rev = _normalize_efa_3d(
             an, -bn, cn, -dn, en, -fn, scale_method="semi_major_axis"
         )
         for got, exp, sign in zip(rev[:6], out[:6], (1, -1, 1, -1, 1, -1)):
@@ -935,7 +940,7 @@ class TestNormMethodParameter:
         )
         expected_scale = np.sqrt(np.pi * a1 * b1)
 
-        _, _, _, _, _, _, alpha, beta, gamma, phi, scale, _ = efa._normalize_3d(
+        _, _, _, _, _, _, alpha, beta, gamma, phi, scale, _ = _normalize_efa_3d(
             an, bn, cn, dn, en, fn
         )
 
@@ -954,9 +959,8 @@ class TestNormMethodParameter:
         an[2] = 1.0
         cn[3] = 0.5
 
-        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics)
         with pytest.raises(ValueError, match="(?i)degenerate"):
-            efa._normalize_3d(an, bn, cn, dn, en, fn)
+            _normalize_efa_3d(an, bn, cn, dn, en, fn)
 
     def test_offsets_hold_zero(self):
         n_harmonics = 6
@@ -969,7 +973,7 @@ class TestNormMethodParameter:
         arrays = coef.reshape(6, n_harmonics + 1)
         assert np.any(arrays[::2, 0] != 0)
 
-        normalized = efa._normalize_3d(*arrays)[:6]
+        normalized = _normalize_efa_3d(*arrays)[:6]
 
         assert_array_equal([row[0] for row in normalized], np.zeros(6))
 
@@ -979,8 +983,6 @@ class TestNormMethodParameter:
         Construct a 3D curve whose 1st harmonic is a known ellipse, then verify
         normalization produces the expected result.
         """
-        n_harmonics = 6
-
         # Known 1st harmonic geometry
         a1, b1 = 5.0, 2.0
         phi1 = 0.3
@@ -999,8 +1001,7 @@ class TestNormMethodParameter:
         en = np.array([0.0, zc1, 0, 0, 0, 0, 0])
         fn = np.array([0.0, zs1, 0, 0, 0, 0, 0])
 
-        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics)
-        An, Bn, Cn, Dn, En, Fn, alpha, beta, gamma, phi, scale, _ = efa._normalize_3d(
+        An, Bn, Cn, Dn, En, Fn, alpha, beta, gamma, phi, scale, _ = _normalize_efa_3d(
             an, bn, cn, dn, en, fn
         )
 
@@ -1049,13 +1050,11 @@ class TestTransform3dNormIntegration:
         assert result.shape == (1, expected_len)
 
     def test_orientation_scale_values_are_correct(self):
-        """The 5 appended values (alpha, beta, gamma, phi, scale) match _normalize_3d output."""
+        """The 5 appended values (alpha, beta, gamma, phi, scale) match _normalize_efa_3d."""
         n_harmonics = 6
         X_coords, _ = _make_3d_outline(
             n_harmonics=n_harmonics, rng=np.random.default_rng(10)
         )
-
-        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics)
 
         # Get raw coefficients first
         efa_raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
@@ -1063,9 +1062,9 @@ class TestTransform3dNormIntegration:
         arrays = raw.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        # Get expected orientation/scale from _normalize_3d
+        # Get expected orientation/scale from _normalize_efa_3d
         _, _, _, _, _, _, alpha_exp, beta_exp, gamma_exp, phi_exp, scale_exp, _ = (
-            efa._normalize_3d(an, bn, cn, dn, en, fn)
+            _normalize_efa_3d(an, bn, cn, dn, en, fn)
         )
 
         # Get from pipeline
@@ -1082,13 +1081,11 @@ class TestTransform3dNormIntegration:
         assert scale_got == pytest.approx(scale_exp, abs=1e-10)
 
     def test_normalized_coefficients_match_direct_call(self):
-        """Normalized coefficients from pipeline match those from _normalize_3d directly."""
+        """Normalized coefficients from pipeline match those from _normalize_efa_3d."""
         n_harmonics = 6
         X_coords, _ = _make_3d_outline(
             n_harmonics=n_harmonics, rng=np.random.default_rng(10)
         )
-
-        efa = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics)
 
         # Get raw coefficients
         efa_raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
@@ -1097,7 +1094,7 @@ class TestTransform3dNormIntegration:
         an, bn, cn, dn, en, fn = arrays
 
         # Direct normalization
-        An, Bn, Cn, Dn, En, Fn, *_ = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        An, Bn, Cn, Dn, En, Fn, *_ = _normalize_efa_3d(an, bn, cn, dn, en, fn)
         expected_coef = np.hstack([An, Bn, Cn, Dn, En, Fn])
 
         # Pipeline normalization
@@ -1397,7 +1394,7 @@ class TestNormalize3dInvariance:
 
 
 class TestSemiMajorAxisNormalization:
-    """Tests for semi-major axis scale factor in _normalize_3d."""
+    """Tests for semi-major axis scale factor in _normalize_efa_3d."""
 
     def test_scale_is_a1_when_semi_major_axis(self):
         """When norm_method='semi_major_axis', returned scale equals a1."""
@@ -1406,9 +1403,6 @@ class TestSemiMajorAxisNormalization:
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
         )
 
-        efa = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis"
-        )
         efa_raw = EllipticFourierAnalysis(
             n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis", norm=False
         )
@@ -1421,7 +1415,9 @@ class TestSemiMajorAxisNormalization:
             an[1], bn[1], cn[1], dn[1], en[1], fn[1]
         )
 
-        *_, scale, _ = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        *_, scale, _ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="semi_major_axis"
+        )
         assert scale == pytest.approx(a1, rel=1e-10)
 
     def test_scale_differs_from_area_method(self):
@@ -1431,20 +1427,17 @@ class TestSemiMajorAxisNormalization:
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
         )
 
-        efa_area = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="area"
-        )
-        efa_semi = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis"
-        )
-
         efa_raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
         coef = efa_raw.fit_transform([X_coords], t=None)[0]
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        *_, scale_area, _ = efa_area._normalize_3d(an, bn, cn, dn, en, fn)
-        *_, scale_semi, _ = efa_semi._normalize_3d(an, bn, cn, dn, en, fn)
+        *_, scale_area, _ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="area"
+        )
+        *_, scale_semi, _ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="semi_major_axis"
+        )
 
         assert scale_area != pytest.approx(scale_semi, rel=1e-3)
 
@@ -1455,9 +1448,6 @@ class TestSemiMajorAxisNormalization:
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
         )
 
-        efa = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis"
-        )
         efa_raw = EllipticFourierAnalysis(
             n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis", norm=False
         )
@@ -1465,7 +1455,9 @@ class TestSemiMajorAxisNormalization:
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        An, Bn, Cn, Dn, En, Fn, *_ = efa._normalize_3d(an, bn, cn, dn, en, fn)
+        An, Bn, Cn, Dn, En, Fn, *_ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="semi_major_axis"
+        )
 
         # Semi-major axis length in canonical form = a1/scale = a1/a1 = 1.0
         assert An[1] == pytest.approx(1.0, abs=1e-10)
@@ -1481,23 +1473,16 @@ class TestSemiMajorAxisNormalization:
             n_harmonics=n_harmonics, rng=np.random.default_rng(42)
         )
 
-        efa_area = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="area"
-        )
-        efa_semi = EllipticFourierAnalysis(
-            n_dim=3, n_harmonics=n_harmonics, norm_method="semi_major_axis"
-        )
-
         efa_raw = EllipticFourierAnalysis(n_dim=3, n_harmonics=n_harmonics, norm=False)
         coef = efa_raw.fit_transform([X_coords], t=None)[0]
         arrays = coef.reshape(6, n_harmonics + 1)
         an, bn, cn, dn, en, fn = arrays
 
-        _, _, _, _, _, _, a_a, b_a, g_a, phi_a, _, _ = efa_area._normalize_3d(
-            an, bn, cn, dn, en, fn
+        _, _, _, _, _, _, a_a, b_a, g_a, phi_a, _, _ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="area"
         )
-        _, _, _, _, _, _, a_s, b_s, g_s, phi_s, _, _ = efa_semi._normalize_3d(
-            an, bn, cn, dn, en, fn
+        _, _, _, _, _, _, a_s, b_s, g_s, phi_s, _, _ = _normalize_efa_3d(
+            an, bn, cn, dn, en, fn, scale_method="semi_major_axis"
         )
 
         assert a_a == pytest.approx(a_s, abs=1e-10)
@@ -3605,3 +3590,155 @@ class TestInverseTransformInputType:
             assert isinstance(out, pd.DataFrame)
             out = out.to_numpy().reshape(expected.shape)
         assert_array_almost_equal(out, expected)
+
+
+#
+#   Registration as a step of its own
+#
+
+
+def _outcome(fn):
+    """Output or error, with the warnings issued, of ``fn()``."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            result = fn()
+        except (ValueError, NotImplementedError) as err:
+            result = err
+    return result, [(w.category, str(w.message)) for w in caught]
+
+
+class TestEFARegistrationStep:
+    """``_EllipticFourierRegistration`` repeats the descriptor's registration."""
+
+    N_HARMONICS = 8
+
+    def _outlines(self, n_dim):
+        if n_dim == 2:
+            X = _load_wings_as_list(4)
+        else:
+            X = [
+                _make_3d_outline(n_harmonics=6, rng=np.random.default_rng(s))[0]
+                for s in (51, 52, 53, 54)
+            ]
+        # One outline traced the other way round.
+        X[1] = X[1][::-1]
+        return X
+
+    def _compare(self, X, method, kw):
+        """Assert the split path equals the descriptor; return the descriptor's."""
+        raw = EllipticFourierAnalysis(
+            n_harmonics=self.N_HARMONICS, n_dim=kw["n_dim"], registration=None
+        ).fit_transform(X)
+        fused, fused_warnings = _outcome(
+            lambda: EllipticFourierAnalysis(
+                n_harmonics=self.N_HARMONICS, registration=method, **kw
+            ).fit_transform(X)
+        )
+        split, split_warnings = _outcome(
+            lambda: _EllipticFourierRegistration(method=method, **kw).fit_transform(raw)
+        )
+        if isinstance(fused, Exception):
+            assert type(split) is type(fused)
+            assert str(split) == str(fused)
+        else:
+            assert_array_equal(split, fused)
+        assert split_warnings == fused_warnings
+        return fused, fused_warnings
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("method", ["auto", None, "first_order", "moment"])
+    @pytest.mark.parametrize("scale", [True, False])
+    @pytest.mark.parametrize("align_parameter", [True, False])
+    @pytest.mark.parametrize("reversal", ["auto", "never", "align"])
+    @pytest.mark.parametrize("sign_method", ["auto", "parameter", "codomain", "shape"])
+    @pytest.mark.parametrize("scale_method", [None, "semi_major_axis"])
+    def test_descriptor_is_descriptor_then_registration(
+        self, n_dim, method, scale, align_parameter, reversal, sign_method, scale_method
+    ):
+        self._compare(
+            self._outlines(n_dim),
+            method,
+            dict(
+                n_dim=n_dim,
+                scale=scale,
+                align_parameter=align_parameter,
+                reversal=reversal,
+                sign_method=sign_method,
+                scale_method=scale_method,
+            ),
+        )
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize(
+        "method, settings",
+        [
+            ("first_order", {"scale_method": "ellipse_area"}),
+            ("first_order", {"align_parameter": False, "scale_method": "ellipse_area"}),
+            ("moment", {"scale": False}),
+            ("moment", {"scale_method": "centroid_size"}),
+            ("first_order", {"sign_method": "shape", "sign_axes": (1, 0)}),
+            ("moment", {"sign_axes": (1, 0)}),
+            ("first_order", {"flip": "half turn"}),
+            ("first_order", {"flip": "half turn", "reversal": "align"}),
+            ("moment", {"flip": "half turn"}),
+        ],
+    )
+    def test_settings_outside_the_grid(self, n_dim, method, settings):
+        if settings.get("flip") == "half turn":
+            settings = {**settings, "flip": (-1.0, -1.0, 1.0)[:n_dim]}
+        fused, _ = self._compare(
+            self._outlines(n_dim), method, {"n_dim": n_dim, **settings}
+        )
+        assert not isinstance(fused, Exception)
+
+    @pytest.mark.parametrize("method", ["first_order", "moment"])
+    def test_tie_warnings(self, method):
+        # Odd harmonics only: x(t + pi) = -x(t), and the skewness cannot
+        # choose the end of an axis.
+        rng = np.random.default_rng(55)
+        t = np.linspace(2 * np.pi / 200, 2 * np.pi, 200)
+        X = []
+        for _ in range(3):
+            coef = np.zeros((2, 2, 6))
+            coef[:, :, [1, 3, 5]] = rng.standard_normal((2, 2, 3))
+            coef[:, :, 1] *= 3
+            k = np.arange(6)[:, None]
+            X.append((coef[:, 0] @ np.cos(k * t) + coef[:, 1] @ np.sin(k * t)).T)
+        _, fused_warnings = self._compare(
+            X, method, {"n_dim": 2, "sign_method": "shape"}
+        )
+        assert fused_warnings
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    def test_a_sample_error_names_the_same_sample(self, n_dim):
+        X = self._outlines(n_dim)
+        # A circle traced twice: no first harmonic.
+        t = np.linspace(2 * np.pi / 200, 2 * np.pi, 200)
+        X[2] = np.column_stack([np.cos(2 * t), np.sin(2 * t), np.zeros_like(t)])[
+            :, :n_dim
+        ]
+        fused, _ = self._compare(X, "first_order", {"n_dim": n_dim})
+        assert isinstance(fused, ValueError)
+        assert str(fused).startswith("Sample 2: ")
+
+    @pytest.mark.parametrize("n_dim", [2, 3])
+    @pytest.mark.parametrize("method", ["first_order", "moment"])
+    def test_idempotent(self, n_dim, method):
+        raw = EllipticFourierAnalysis(
+            n_harmonics=self.N_HARMONICS, n_dim=n_dim, registration=None
+        ).fit_transform(self._outlines(n_dim))
+        reg = _EllipticFourierRegistration(n_dim=n_dim, method=method)
+        once = reg.fit_transform(raw)
+        assert_allclose(reg.fit_transform(once), once, atol=1e-12)
+
+    def test_infers_n_harmonics_from_the_width(self):
+        reg = _EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9)))
+        assert reg._n_harmonics == 8
+        assert reg._resolved_method == "first_order"
+        with pytest.raises(ValueError, match="Input width"):
+            _EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9 + 1)))
+
+    def test_return_transform_is_reserved(self):
+        with pytest.raises(NotImplementedError, match="return_transform"):
+            _EllipticFourierRegistration(return_transform=True).fit(np.ones((2, 36)))

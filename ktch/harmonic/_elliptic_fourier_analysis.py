@@ -26,6 +26,7 @@ import pandas as pd
 from sklearn.base import (
     BaseEstimator,
     ClassNamePrefixFeaturesOutMixin,
+    OneToOneFeatureMixin,
     TransformerMixin,
 )
 from sklearn.utils.parallel import Parallel, delayed
@@ -36,6 +37,7 @@ from ._registration import (
     _SIGN_TOL,
     REFLECT_NOT_IMPLEMENTED,
     SampleRecord,
+    _BaseRegistration,
     call_for_sample,
     check_coefficients,
     choose_candidate,
@@ -341,32 +343,9 @@ class EllipticFourierAnalysis(
     """
 
     _VALID_NORM_METHODS = {None, "area", "semi_major_axis"}
-    _VALID_REGISTRATIONS = {
-        None,
-        "first_order",
-        "moment",
-        "landmark",
-        "rotational_match",
-    }
-    _VALID_SCALE_METHODS = {
-        None,
-        "semi_major_axis",
-        "ellipse_area",
-        "centroid_size",
-    }
-    # Size measures permitted per registration method.
-    _SCALE_METHODS_BY_REGISTRATION = {
-        "first_order": {None, "semi_major_axis", "ellipse_area"},
-        "moment": {None, "centroid_size"},
-    }
     # Deprecated norm_method -> new scale_method names.
     _LEGACY_SCALE_METHOD_MAP = {
         "area": "ellipse_area",
-        "semi_major_axis": "semi_major_axis",
-    }
-    # New scale_method -> legacy values understood by _normalize_2d/_normalize_3d.
-    _SCALE_METHOD_TO_LEGACY = {
-        "ellipse_area": "area",
         "semi_major_axis": "semi_major_axis",
     }
 
@@ -437,9 +416,7 @@ class EllipticFourierAnalysis(
             method = self.registration
             scale = self.scale
 
-        # Resolve "auto": register 2D/3D shape data, leave others unregistered.
-        if method == "auto":
-            method = "first_order" if self.n_dim in (2, 3) else None
+        method = _resolve_efa_method(method, self.n_dim)
 
         # scale_method <- norm_method
         if self.norm_method is not None:
@@ -474,73 +451,7 @@ class EllipticFourierAnalysis(
 
     def _validate_registration(self, method, scale, scale_method, return_extras):
         """Validate effective registration settings; raise on bad combos."""
-        if method not in self._VALID_REGISTRATIONS:
-            valid = sorted(str(m) for m in self._VALID_REGISTRATIONS)
-            raise ValueError(f"registration must be one of {valid}, got '{method}'")
-        if method in ("landmark", "rotational_match"):
-            raise NotImplementedError(
-                f"registration='{method}' is reserved and not implemented yet."
-            )
-        if scale_method not in self._VALID_SCALE_METHODS:
-            raise ValueError(
-                f"scale_method must be one of "
-                f"{sorted(str(m) for m in self._VALID_SCALE_METHODS)}, "
-                f"got '{scale_method}'"
-            )
-        validate_values(
-            sign_method=self.sign_method,
-            sign_axes=self.sign_axes,
-            flip=self.flip,
-            reversal=self.reversal,
-            n_dim=self.n_dim,
-        )
-        if method is None:
-            if return_extras:
-                raise ValueError(
-                    "return_transform/return_orientation_scale requires "
-                    "registration != None."
-                )
-            return
-        if self.reflect:
-            raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
-        validate_sign_method(
-            self.sign_method, method, align_parameter=self.align_parameter
-        )
-        if self.n_dim not in (2, 3):
-            raise ValueError(
-                f"registration='{method}' applies to 2D/3D shape data only; "
-                f"got n_dim={self.n_dim}. Use registration=None for non-shape "
-                "data (normalization of n-D fields belongs to a separate "
-                "interface)."
-            )
-        validate_sign_axes(
-            self.sign_axes,
-            method,
-            n_dim=self.n_dim,
-            normal_axis_kept=self.n_dim == 3 and self.reversal != "align",
-        )
-        validate_flip(
-            self.flip, method, n_dim=self.n_dim, align_parameter=self.align_parameter
-        )
-        validate_reversal(self.reversal, method, align_parameter=self.align_parameter)
-        allowed = self._SCALE_METHODS_BY_REGISTRATION[method]
-        if scale_method not in allowed:
-            raise ValueError(
-                f"scale_method='{scale_method}' is not valid for "
-                f"registration='{method}'; valid options: "
-                f"{sorted(str(m) for m in allowed)}."
-            )
-        if return_extras and not (method == "first_order" and self.n_dim in (2, 3)):
-            raise NotImplementedError(
-                "return_transform/return_orientation_scale is currently "
-                "implemented only for registration='first_order' with "
-                "n_dim in (2, 3)."
-            )
-        if return_extras and not self.align_parameter:
-            raise NotImplementedError(
-                "return_transform/return_orientation_scale is not yet "
-                "implemented for align_parameter=False."
-            )
+        _validate_efa_registration(self, method, scale_method, return_extras)
 
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
@@ -662,32 +573,7 @@ class EllipticFourierAnalysis(
             for i in range(len(X_))
         )
         X_transformed = np.stack([coef for coef, _ in results])
-        records = [record for _, record in results]
-
-        if (
-            method == "first_order"
-            and n_dim == 2
-            and (not self.align_parameter or self.reversal == "never")
-        ):
-            warn_mixed_directions(
-                records,
-                setting=(
-                    "align_parameter=False"
-                    if not self.align_parameter
-                    else "reversal='never'"
-                ),
-                remedy=(
-                    "Mirror the specimens that are mirror images, then orient "
-                    "the outlines with orient_counterclockwise, which agrees "
-                    "with the direction counted here unless an outline's "
-                    "first-harmonic ellipse is very thin."
-                ),
-            )
-        warn_sign_choices(
-            records,
-            sign_method=resolve_sign_method(method, self.sign_method),
-        )
-
+        _warn_efa_records([record for _, record in results], self, method)
         return X_transformed
 
     def inverse_transform(self, X_transformed, t_num=100, as_frame=False):
@@ -819,166 +705,21 @@ class EllipticFourierAnalysis(
         T = np.sum(dt)
         # DC offset per axis (weighted mean over the contour)
         offsets = 2.0 * (dt @ X_arr[1:]) / T
-        cos_rows = [
-            np.append(offsets[d], _cse(diffs[:, d], dt, n_harmonics))
-            for d in range(n_dim)
-        ]
-        sin_rows = [
-            np.append(0.0, _sse(diffs[:, d], dt, n_harmonics)) for d in range(n_dim)
-        ]
+        raw_rows = []
+        for d in range(n_dim):
+            raw_rows.append(np.append(offsets[d], _cse(diffs[:, d], dt, n_harmonics)))
+            raw_rows.append(np.append(0.0, _sse(diffs[:, d], dt, n_harmonics)))
 
         method, scale, scale_method, return_extras = self._resolve_registration()
         self._validate_registration(method, scale, scale_method, return_extras)
-
-        def _raw_rows():
-            out = []
-            for d in range(n_dim):
-                out.append(cos_rows[d])
-                out.append(sin_rows[d])
-            return out
-
-        if method is None:
-            return np.hstack(_raw_rows()), SampleRecord()
-
-        flip = validate_flip(
-            self.flip, method, n_dim=n_dim, align_parameter=self.align_parameter
-        )
-        sign_axes = validate_sign_axes(
-            self.sign_axes,
+        return _register_efa_coef(
+            np.hstack(raw_rows),
             method,
-            n_dim=n_dim,
-            normal_axis_kept=n_dim == 3 and self.reversal != "align",
+            **_efa_settings(self),
+            scale=scale,
+            scale_method=scale_method,
+            return_extras=return_extras,
         )
-
-        if method == "moment":
-            if return_extras:
-                raise NotImplementedError(
-                    "return_transform is not yet implemented for registration='moment'."
-                )
-            raw_flat = np.hstack(_raw_rows())
-            # The first-order block: the cosine and sine vectors of harmonic 1.
-            m1 = (
-                np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
-                if n_harmonics >= 1
-                else None
-            )
-            return moment_register(
-                raw_flat,
-                n_dim,
-                scale=scale,
-                sign_method=self.sign_method,
-                first_order_block=m1,
-                flip=flip,
-                sign_axes=sign_axes,
-                sample_shape=_efa_shape_chunks,
-            )
-
-        # method == "first_order"
-        if not scale:
-            raise NotImplementedError(
-                "scale=False (form space) is not yet implemented for "
-                "registration='first_order'."
-            )
-        m1 = np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
-        direction = running_direction(m1) if n_dim == 2 else 0
-        if not self.align_parameter:
-            registered = self._polar_frame_register(
-                cos_rows, sin_rows, m1, scale_method
-            )
-            return registered, SampleRecord(direction=direction)
-
-        # New scale_method names map onto the legacy values understood by
-        # _normalize_2d/_normalize_3d ("ellipse_area" -> "area").
-        legacy_sm = (
-            None if scale_method is None else self._SCALE_METHOD_TO_LEGACY[scale_method]
-        )
-        sign_method = resolve_sign_method("first_order", self.sign_method)
-        if n_dim == 2:
-            an, bn, cn, dn, psi, s, choice = self._normalize_2d(
-                cos_rows[0],
-                sin_rows[0],
-                cos_rows[1],
-                sin_rows[1],
-                scale_method=legacy_sm,
-                sign_method=sign_method,
-                flip=flip,
-                sign_axes=sign_axes,
-            )
-            # A clockwise outline (negative registered first-order y-sine) is
-            # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
-            # the same shape traced the other way round gives the same
-            # coefficients. reversal="never" keeps it.
-            if dn[1] < 0 and self.reversal != "never":
-                bn = -bn
-                dn = -dn
-            rows = [an, bn, cn, dn]
-            extras = [psi, s]
-        elif n_dim == 3:
-            (
-                an,
-                bn,
-                cn,
-                dn,
-                en,
-                fn,
-                alpha,
-                beta,
-                gamma,
-                phi,
-                s,
-                choice,
-            ) = self._normalize_3d(
-                cos_rows[0],
-                sin_rows[0],
-                cos_rows[1],
-                sin_rows[1],
-                cos_rows[2],
-                sin_rows[2],
-                scale_method=legacy_sm,
-                sign_method=sign_method,
-                flip=flip,
-                sign_axes=sign_axes,
-                reversal=self.reversal == "align",
-            )
-            rows = [an, bn, cn, dn, en, fn]
-            extras = [alpha, beta, gamma, phi, s]
-        else:  # unreachable: _validate_registration rejects non-2D/3D first.
-            raise ValueError(
-                f"registration applies to 2D/3D shape data only; got n_dim={n_dim}."
-            )
-
-        record = SampleRecord(direction=direction, sign=choice)
-        if return_extras:
-            return np.hstack(rows + extras), record
-        return np.hstack(rows), record
-
-    def _polar_frame_register(self, cos_rows, sin_rows, m1, scale_method):
-        """``align_parameter=False``: rotate the codomain by the polar factor of ``M1``.
-
-        The parameterization is kept; every harmonic ``k >= 1`` becomes
-        ``R C_k / scale`` with ``R`` from :func:`first_order_polar_frame`, and
-        the offsets (index 0) hold 0.
-        """
-        n_dim = len(cos_rows)
-        rotation, sigma = first_order_polar_frame(
-            m1,
-            size_tol=negligible_size(
-                [row[1:] for row in cos_rows] + [row[1:] for row in sin_rows]
-            ),
-        )
-        if scale_method is None:
-            scale_method = "semi_major_axis" if n_dim == 2 else "ellipse_area"
-        if scale_method == "semi_major_axis":
-            s = sigma[0]
-        else:  # "ellipse_area"
-            s = np.sqrt(np.pi * sigma[0] * sigma[1])
-        cos = rotation @ np.array([row[1:] for row in cos_rows]) / s
-        sin = rotation @ np.array([row[1:] for row in sin_rows]) / s
-        rows = []
-        for d in range(n_dim):
-            rows.append(np.append(0.0, cos[d]))
-            rows.append(np.append(0.0, sin[d]))
-        return np.hstack(rows)
 
     def _transform_single_2d(
         self,
@@ -992,135 +733,6 @@ class EllipticFourierAnalysis(
         that target the 2D path explicitly.
         """
         return self._transform_single(X, t=t, duplicated_points=duplicated_points)
-
-    def _normalize_2d(
-        self,
-        an,
-        bn,
-        cn,
-        dn,
-        keep_start_point=False,
-        scale_method=None,
-        sign_method="parameter",
-        flip=None,
-        sign_axes=None,
-        sign_tol=_SIGN_TOL,
-    ):
-        """Normalize Fourier coefficients.
-
-        ``scale_method`` accepts the legacy values ``"area"`` /
-        ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
-        ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
-        ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
-        major axis, and
-        ``flip`` (validated signs or ``None``) applies the half turn after it
-        (see the class docstring).
-
-        Todo:
-            - [ ] Procrustes alignment -> in coordinate values?
-
-        Returns
-        -------
-        An, Bn, Cn, Dn : np.ndarray
-            Normalized coefficient arrays (the offset, which holds 0, then the
-            harmonics).
-        psi : float
-            Orientation (phase) of the 1st ellipse in radians.
-        scale : float
-            Scaling factor. semi-major axis length, or area of the 1st ellipse.
-        choice : SignChoice or None
-            How ``sign_method`` chose the end of the major axis (``None`` with
-            ``keep_start_point``).
-        """
-        a1 = an[1]
-        b1 = bn[1]
-        c1 = cn[1]
-        d1 = dn[1]
-
-        theta = 0.5 * np.arctan2(2 * (a1 * b1 + c1 * d1), a1**2 + c1**2 - b1**2 - d1**2)
-
-        [[a_s, b_s], [c_s, d_s]] = np.array([[a1, b1], [c1, d1]]).dot(
-            rotation_matrix_2d(theta)
-        )
-        s1 = a_s**2 + c_s**2
-        s2 = b_s**2 + d_s**2
-
-        if s1 < s2:
-            if theta < 0:
-                theta = theta + np.pi / 2
-            else:
-                theta = theta - np.pi / 2
-
-        cos_th = np.cos(theta)
-        sin_th = np.sin(theta)
-        a_s = a1 * cos_th + b1 * sin_th
-        c_s = c1 * cos_th + d1 * sin_th
-        semi_major = np.sqrt(a_s**2 + c_s**2)
-        if semi_major <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:]]):
-            raise ValueError(
-                "Degenerate first harmonic (negligible against the higher "
-                "harmonics); cannot register. Use registration='moment' or None."
-            )
-
-        norm_method = scale_method if scale_method is not None else self.norm_method
-        if norm_method is None:
-            norm_method = "semi_major_axis"
-
-        if norm_method == "semi_major_axis":
-            scale = semi_major
-        else:  # "area"
-            b_s = -a1 * sin_th + b1 * cos_th
-            d_s = -c1 * sin_th + d1 * cos_th
-            semi_minor = np.sqrt(b_s**2 + d_s**2)
-            if _is_segment(semi_major, semi_minor):
-                raise ValueError(_zero_area_message(semi_minor / semi_major))
-            scale = np.sqrt(np.pi * semi_major * semi_minor)
-
-        psi = np.arctan2(c_s, a_s)
-
-        def _register(theta, psi):
-            coef_norm_list = []
-            r_psi = rotation_matrix_2d(-psi)
-            for n in range(1, len(an)):
-                r_ntheta = rotation_matrix_2d(n * theta)
-                coef_orig = np.array([[an[n], bn[n]], [cn[n], dn[n]]])
-                coef_norm_tmp = (1 / scale) * np.dot(np.dot(r_psi, coef_orig), r_ntheta)
-                coef_norm_list.append(coef_norm_tmp.reshape(-1))
-
-            coef_norm = np.stack(coef_norm_list)
-            # Index 0, the offsets, holds 0: registration removes translation.
-            return tuple(np.append(0.0, coef_norm[:, j]) for j in range(4))
-
-        choice = None
-        if keep_start_point:
-            theta = 0
-        else:
-            # The residual group of degree 1: the identity and the half turn
-            # (codomain -I, start point moved by pi), which takes the other end
-            # of the major axis.
-            scores = {
-                "parameter": [shift_score(theta), shift_score(theta + np.pi)],
-                "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
-            }
-            if sign_method == "shape":
-                An, Bn, Cn, Dn = _register(theta, psi)
-                mat = np.array([np.append(An, Bn), np.append(Cn, Dn)])
-                scores["shape"] = shape_choice(
-                    lambda refine: _efa_shape_chunks(mat, refine),
-                    [[1.0, 1.0], [-1.0, -1.0]],
-                    tol=sign_tol,
-                    axes=sign_axes,
-                )
-            choice = choose_candidate(scores, sign_route(sign_method))
-            half_turns = int(choice.index == 1)
-            if flip is not None and flip[0] < 0:
-                half_turns += 1
-            if half_turns % 2:
-                theta = theta + np.pi
-                psi = math.remainder(psi + np.pi, 2.0 * np.pi)
-
-        An, Bn, Cn, Dn = _register(theta, psi)
-        return An, Bn, Cn, Dn, psi, scale, choice
 
     def _inverse_transform_single(self, coef, t_num=100):
         n_axes = 2 * self.n_dim
@@ -1166,190 +778,6 @@ class EllipticFourierAnalysis(
         that target the 3D path explicitly.
         """
         return self._transform_single(X, t=t, duplicated_points=duplicated_points)
-
-    def _normalize_3d(
-        self,
-        an,
-        bn,
-        cn,
-        dn,
-        en,
-        fn,
-        scale_method=None,
-        sign_method="parameter",
-        flip=None,
-        sign_axes=None,
-        sign_tol=_SIGN_TOL,
-        reversal=False,
-    ):
-        """Normalize 3D EFA coefficients.
-
-        ``scale_method`` accepts the legacy values ``"area"`` /
-        ``"semi_major_axis"``; ``None`` falls back to ``self.norm_method``.
-        ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
-        ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
-        major axis, keeping the running direction unless ``reversal`` also
-        offers the two elements that turn the curve over, and ``flip``
-        (validated signs or ``None``) applies its element after it (see the
-        class docstring).
-
-        Applies the 3-step normalization algorithm:
-        1. Rescaling by a scale factor determined by ``scale_method``
-           (``None`` resolves to ``"area"`` for 3D):
-
-           - ``"area"``: ``scale = sqrt(pi * a1 * b1)``
-           - ``"semi_major_axis"``: ``scale = a1``
-
-        2. Reorientation by the 1st harmonic's frame
-        3. Phase shift using the 1st harmonic's phase angle
-
-        Parameters
-        ----------
-        an, bn, cn, dn, en, fn : np.ndarray of shape (n_harmonics+1,)
-            Raw Fourier coefficient arrays. Index 0 is the offset.
-
-        Returns
-        -------
-        An, Bn, Cn, Dn, En, Fn : np.ndarray of shape (n_harmonics+1,)
-            Normalized coefficient arrays.
-        alpha, beta, gamma : float
-            ZXZ Euler angles of the 1st harmonic ellipse.
-        phi : float
-            Phase angle of the 1st harmonic ellipse.
-        scale : float
-            Scaling factor. ``sqrt(pi * a1 * b1)`` when ``norm_method="area"``,
-            or ``a1`` when ``norm_method="semi_major_axis"``.
-        choice : SignChoice
-            How ``sign_method`` chose the end of the major axis.
-
-        Notes
-        -----
-        When ``return_orientation_scale=True`` in 3D, these five values are
-        appended to the transform output in the order:
-        ``[alpha, beta, gamma, phi, scale]``.
-        """
-        # Extract geometric parameters of the 1st harmonic
-        phi1, a1, b1, frame1 = _ellipse_frame_3d(
-            an[1], bn[1], cn[1], dn[1], en[1], fn[1]
-        )
-        alpha1, beta1, gamma1 = _ellipse_euler_zxz(frame1)
-
-        # Handle degenerate 1st harmonic
-        if a1 <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:], en[1:], fn[1:]]):
-            raise ValueError(
-                "Degenerate first harmonic (negligible against the higher "
-                "harmonics); cannot register. Use registration='moment' or None."
-            )
-
-        # 1. Rescaling
-        norm_method = scale_method if scale_method is not None else self.norm_method
-        if norm_method is None:
-            norm_method = "area"
-
-        if norm_method == "semi_major_axis":
-            scale = a1
-        else:
-            # Area-based (Godefroy et al. 2012)
-            if _is_segment(a1, b1):
-                raise ValueError(_zero_area_message(b1 / a1))
-            area1 = np.pi * a1 * b1
-            scale = np.sqrt(area1)
-
-        # 2. Reorientation matrix (Omega1_inv = Omega1^T). The frame built from
-        # the coefficients is applied as it is; rebuilding it from the Euler
-        # angles loses precision near beta = 0 or pi.
-        Omega1 = frame1
-
-        def _register(Omega1, phi1):
-            Omega1_inv = Omega1.T
-            n_harmonics = len(an) - 1
-            An = np.empty_like(an)
-            Bn = np.empty_like(bn)
-            Cn = np.empty_like(cn)
-            Dn = np.empty_like(dn)
-            En = np.empty_like(en)
-            Fn = np.empty_like(fn)
-
-            # Index 0, the offsets, holds 0: registration removes translation.
-            for coef in (An, Bn, Cn, Dn, En, Fn):
-                coef[0] = 0.0
-
-            for k in range(1, n_harmonics + 1):
-                # Build 3x2 coefficient matrix
-                # C_k = [[an_k, bn_k], [cn_k, dn_k], [en_k, fn_k]]
-                C_k = np.array(
-                    [
-                        [an[k], bn[k]],
-                        [cn[k], dn[k]],
-                        [en[k], fn[k]],
-                    ]
-                )
-
-                # 3. Phase rotation uses k*phi1 for harmonic k
-                # Removing phase phi1 means substituting t -> t + phi1:
-                #   new_xc = xc*cos(k*phi1) + xs*sin(k*phi1)
-                #   new_xs = -xc*sin(k*phi1) + xs*cos(k*phi1)
-                # In matrix form: C_k @ R(-k*phi1) where R is the standard
-                # rotation matrix
-                angle_k = k * phi1
-                cos_k = np.cos(angle_k)
-                sin_k = np.sin(angle_k)
-                R_phase_k = np.array(
-                    [
-                        [cos_k, sin_k],
-                        [-sin_k, cos_k],
-                    ]
-                )
-
-                # Apply: C'_k = (1/scale) * Omega1_inv @ C_k @ R_phase_k
-                C_norm = (1.0 / scale) * Omega1_inv @ C_k @ R_phase_k
-
-                An[k] = C_norm[0, 0]
-                Bn[k] = C_norm[0, 1]
-                Cn[k] = C_norm[1, 0]
-                Dn[k] = C_norm[1, 1]
-                En[k] = C_norm[2, 0]
-                Fn[k] = C_norm[2, 1]
-            return An, Bn, Cn, Dn, En, Fn
-
-        # The residual group of degree 1: the identity and the half turn about
-        # the normal (start point moved by pi), which takes the other end of
-        # the major axis, and with ``reversal`` the two that turn the curve
-        # over (the parameter reversed).
-        patterns = residual_patterns(3, reversal=reversal)
-        scores = {
-            "parameter": parameter_scores(phi1, patterns),
-            "codomain": [np.trace(Omega1 @ np.diag(g)) for g in patterns],
-        }
-        if sign_method == "shape":
-            An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
-            mat = np.array([np.append(An, Bn), np.append(Cn, Dn), np.append(En, Fn)])
-            scores["shape"] = shape_choice(
-                lambda refine: _efa_shape_chunks(mat, refine),
-                patterns,
-                tol=sign_tol,
-                axes=sign_axes,
-            )
-        choice = choose_candidate(scores, sign_route(sign_method))
-        # The element with codomain signs S, the choice's and then ``flip``'s:
-        # Omega1 -> Omega1 S, the start point moved by pi, and the parameter
-        # reversed.
-        element = patterns[choice.index]
-        if flip is not None:
-            element = element * np.asarray(flip, dtype=float)
-        shift, reverse = flip_parts(element)
-        if choice.index or flip is not None:
-            Omega1 = Omega1 @ np.diag(element)
-            if shift:
-                phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
-            alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
-
-        An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
-
-        if reverse:  # t -> -t: the sine coefficients change sign
-            Bn[1:], Dn[1:], Fn[1:] = -Bn[1:], -Dn[1:], -Fn[1:]
-
-        return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale, choice
 
     ###########################################################
     #
@@ -1413,6 +841,717 @@ class EllipticFourierAnalysis(
             elif self.n_dim == 2:
                 feature_names += ["psi", "scale"]
         return feature_names
+
+
+class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
+    """Registration of flat EFA coefficient vectors.
+
+    The registration that :class:`EllipticFourierAnalysis` applies, as a step
+    of its own: ``EllipticFourierAnalysis(registration=m, **kw)`` gives the
+    output of ``EllipticFourierAnalysis(registration=None)`` followed by this
+    class with ``method=m`` and the same ``kw``. The parameters are those of
+    :class:`EllipticFourierAnalysis`, with ``method`` for ``registration``
+    and without the deprecated ``norm``, ``norm_method`` and
+    ``return_orientation_scale``; ``return_transform=True`` raises
+    ``NotImplementedError``. ``n_harmonics`` is inferred from the input
+    width, ``2 * n_dim * (n_harmonics + 1)``.
+    """
+
+    def __init__(
+        self,
+        n_dim=2,
+        method="auto",
+        scale=True,
+        scale_method=None,
+        align_parameter=True,
+        reflect=False,
+        return_transform=False,
+        n_jobs=None,
+        verbose=0,
+        *,
+        reversal="auto",
+        sign_method="auto",
+        sign_axes=None,
+        flip=None,
+    ):
+        super().__init__(
+            n_dim=n_dim,
+            method=method,
+            scale=scale,
+            scale_method=scale_method,
+            align_parameter=align_parameter,
+            reflect=reflect,
+            return_transform=return_transform,
+            n_jobs=n_jobs,
+            verbose=verbose,
+            reversal=reversal,
+            sign_method=sign_method,
+            sign_axes=sign_axes,
+            flip=flip,
+        )
+
+    def _setup(self, X):
+        if self.n_dim < 1:
+            raise ValueError(f"n_dim must be a positive integer, got {self.n_dim}")
+        width = 2 * self.n_dim
+        if self.n_features_in_ % width:
+            raise ValueError(
+                f"Input width {self.n_features_in_} is not "
+                f"2 * n_dim * (n_harmonics + 1) for n_dim={self.n_dim}."
+            )
+        self._n_harmonics = int(self.n_features_in_ // width) - 1
+        self._resolved_method = self._resolve_method()
+
+    def _resolve_method(self):
+        return _resolve_efa_method(self.method, self.n_dim)
+
+    def _validate(self):
+        if self.return_transform:
+            raise NotImplementedError(
+                "return_transform is not yet implemented for this estimator."
+            )
+        _validate_efa_registration(
+            self, self._resolved_method, self.scale_method, return_extras=False
+        )
+
+    def _register_single(self, coef_flat):
+        """Register one flat vector; return it with its :class:`SampleRecord`."""
+        return _register_efa_coef(
+            coef_flat,
+            self._resolved_method,
+            **_efa_settings(self),
+            scale=self.scale,
+            scale_method=self.scale_method,
+        )
+
+    def _warn_records(self, records):
+        _warn_efa_records(records, self, self._resolved_method)
+
+
+###########################################################
+#
+#   registration kernel
+#
+###########################################################
+
+_REGISTRATIONS = {None, "first_order", "moment", "landmark", "rotational_match"}
+_SCALE_METHODS = {None, "semi_major_axis", "ellipse_area", "centroid_size"}
+# Size measures permitted per registration method.
+_SCALE_METHODS_BY_REGISTRATION = {
+    "first_order": {None, "semi_major_axis", "ellipse_area"},
+    "moment": {None, "centroid_size"},
+}
+# New scale_method -> legacy values understood by the normalizers
+# (_normalize_efa_2d, _normalize_efa_3d).
+_SCALE_METHOD_TO_LEGACY = {
+    "ellipse_area": "area",
+    "semi_major_axis": "semi_major_axis",
+}
+
+
+def _resolve_efa_method(method, n_dim):
+    """Resolve ``"auto"``: register 2D/3D shape data, leave others unregistered."""
+    if method == "auto":
+        return "first_order" if n_dim in (2, 3) else None
+    return method
+
+
+def _efa_settings(est):
+    """The registration settings of ``est`` that :func:`_register_efa_coef` reads.
+
+    ``scale`` and ``scale_method`` are passed apart: the descriptor resolves
+    them from its deprecated aliases first.
+    """
+    return dict(
+        n_dim=est.n_dim,
+        align_parameter=est.align_parameter,
+        reversal=est.reversal,
+        sign_method=est.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+    )
+
+
+def _validate_efa_registration(est, method, scale_method, return_extras):
+    """Validate the registration settings of ``est`` for the resolved ``method``."""
+    if method not in _REGISTRATIONS:
+        valid = sorted(str(m) for m in _REGISTRATIONS)
+        raise ValueError(f"registration must be one of {valid}, got '{method}'")
+    if method in ("landmark", "rotational_match"):
+        raise NotImplementedError(
+            f"registration='{method}' is reserved and not implemented yet."
+        )
+    if scale_method not in _SCALE_METHODS:
+        raise ValueError(
+            f"scale_method must be one of "
+            f"{sorted(str(m) for m in _SCALE_METHODS)}, "
+            f"got '{scale_method}'"
+        )
+    validate_values(
+        sign_method=est.sign_method,
+        sign_axes=est.sign_axes,
+        flip=est.flip,
+        reversal=est.reversal,
+        n_dim=est.n_dim,
+    )
+    if method is None:
+        if return_extras:
+            raise ValueError(
+                "return_transform/return_orientation_scale requires "
+                "registration != None."
+            )
+        return
+    if est.reflect:
+        raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
+    validate_sign_method(est.sign_method, method, align_parameter=est.align_parameter)
+    if est.n_dim not in (2, 3):
+        raise ValueError(
+            f"registration='{method}' applies to 2D/3D shape data only; "
+            f"got n_dim={est.n_dim}. Use registration=None for non-shape "
+            "data (normalization of n-D fields belongs to a separate "
+            "interface)."
+        )
+    validate_sign_axes(
+        est.sign_axes,
+        method,
+        n_dim=est.n_dim,
+        normal_axis_kept=est.n_dim == 3 and est.reversal != "align",
+    )
+    validate_flip(
+        est.flip, method, n_dim=est.n_dim, align_parameter=est.align_parameter
+    )
+    validate_reversal(est.reversal, method, align_parameter=est.align_parameter)
+    allowed = _SCALE_METHODS_BY_REGISTRATION[method]
+    if scale_method not in allowed:
+        raise ValueError(
+            f"scale_method='{scale_method}' is not valid for "
+            f"registration='{method}'; valid options: "
+            f"{sorted(str(m) for m in allowed)}."
+        )
+    if return_extras and not (method == "first_order" and est.n_dim in (2, 3)):
+        raise NotImplementedError(
+            "return_transform/return_orientation_scale is currently "
+            "implemented only for registration='first_order' with "
+            "n_dim in (2, 3)."
+        )
+    if return_extras and not est.align_parameter:
+        raise NotImplementedError(
+            "return_transform/return_orientation_scale is not yet "
+            "implemented for align_parameter=False."
+        )
+
+
+def _warn_efa_records(records, est, method):
+    """Warn once per batch about what registration read from the samples."""
+    if (
+        method == "first_order"
+        and est.n_dim == 2
+        and (not est.align_parameter or est.reversal == "never")
+    ):
+        warn_mixed_directions(
+            records,
+            setting=(
+                "align_parameter=False"
+                if not est.align_parameter
+                else "reversal='never'"
+            ),
+            remedy=(
+                "Mirror the specimens that are mirror images, then orient "
+                "the outlines with orient_counterclockwise, which agrees "
+                "with the direction counted here unless an outline's "
+                "first-harmonic ellipse is very thin."
+            ),
+        )
+    warn_sign_choices(
+        records,
+        sign_method=resolve_sign_method(method, est.sign_method),
+    )
+
+
+def _register_efa_coef(
+    coef_flat,
+    method,
+    *,
+    n_dim,
+    scale,
+    scale_method,
+    align_parameter,
+    reversal,
+    sign_method,
+    sign_axes,
+    flip,
+    return_extras=False,
+):
+    """Register one flat EFA coefficient vector with the resolved ``method``.
+
+    The kernel of :class:`EllipticFourierAnalysis` and
+    :class:`_EllipticFourierRegistration`. ``coef_flat`` holds, per axis,
+    ``[cos_0..cos_n, sin_0..sin_n]``, with the offsets at the cosine index 0.
+
+    Returns
+    -------
+    coef : ndarray
+        Registered flat coefficients, with the orientation and scale columns
+        appended when ``return_extras``.
+    record : SampleRecord
+        What the registration read from the sample: the running direction
+        of a 2D outline under ``"first_order"``, and how ``sign_method``
+        chose the residual-group element.
+    """
+    if method is None:
+        return coef_flat, SampleRecord()
+
+    # Validation has limited n_dim to 2 or 3, and accepts an integral float.
+    n_dim = int(n_dim)
+    rows = np.asarray(coef_flat, dtype=float).reshape(n_dim, 2, -1)
+    cos_rows = [rows[d, 0] for d in range(n_dim)]
+    sin_rows = [rows[d, 1] for d in range(n_dim)]
+    n_harmonics = rows.shape[2] - 1
+
+    flip = validate_flip(flip, method, n_dim=n_dim, align_parameter=align_parameter)
+    sign_axes = validate_sign_axes(
+        sign_axes,
+        method,
+        n_dim=n_dim,
+        normal_axis_kept=n_dim == 3 and reversal != "align",
+    )
+
+    if method == "moment":
+        if return_extras:
+            raise NotImplementedError(
+                "return_transform is not yet implemented for registration='moment'."
+            )
+        # The first-order block: the cosine and sine vectors of harmonic 1.
+        m1 = (
+            np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
+            if n_harmonics >= 1
+            else None
+        )
+        return moment_register(
+            coef_flat,
+            n_dim,
+            scale=scale,
+            sign_method=sign_method,
+            first_order_block=m1,
+            flip=flip,
+            sign_axes=sign_axes,
+            sample_shape=_efa_shape_chunks,
+        )
+
+    # method == "first_order"
+    if not scale:
+        raise NotImplementedError(
+            "scale=False (form space) is not yet implemented for "
+            "registration='first_order'."
+        )
+    m1 = np.array([[cos_rows[d][1], sin_rows[d][1]] for d in range(n_dim)])
+    direction = running_direction(m1) if n_dim == 2 else 0
+    if not align_parameter:
+        registered = _efa_polar_frame_register(cos_rows, sin_rows, m1, scale_method)
+        return registered, SampleRecord(direction=direction)
+
+    # New scale_method names map onto the legacy values understood by
+    # the normalizers ("ellipse_area" -> "area").
+    legacy_sm = None if scale_method is None else _SCALE_METHOD_TO_LEGACY[scale_method]
+    sign_method = resolve_sign_method("first_order", sign_method)
+    if n_dim == 2:
+        an, bn, cn, dn, psi, s, choice = _normalize_efa_2d(
+            cos_rows[0],
+            sin_rows[0],
+            cos_rows[1],
+            sin_rows[1],
+            scale_method=legacy_sm,
+            sign_method=sign_method,
+            flip=flip,
+            sign_axes=sign_axes,
+        )
+        # A clockwise outline (negative registered first-order y-sine) is
+        # reversed, t -> -t, by negating the sine columns, as DHA-2D does:
+        # the same shape traced the other way round gives the same
+        # coefficients. reversal="never" keeps it.
+        if dn[1] < 0 and reversal != "never":
+            bn = -bn
+            dn = -dn
+        out_rows = [an, bn, cn, dn]
+        extras = [psi, s]
+    elif n_dim == 3:
+        (
+            an,
+            bn,
+            cn,
+            dn,
+            en,
+            fn,
+            alpha,
+            beta,
+            gamma,
+            phi,
+            s,
+            choice,
+        ) = _normalize_efa_3d(
+            cos_rows[0],
+            sin_rows[0],
+            cos_rows[1],
+            sin_rows[1],
+            cos_rows[2],
+            sin_rows[2],
+            scale_method=legacy_sm,
+            sign_method=sign_method,
+            flip=flip,
+            sign_axes=sign_axes,
+            reversal=reversal == "align",
+        )
+        out_rows = [an, bn, cn, dn, en, fn]
+        extras = [alpha, beta, gamma, phi, s]
+    else:  # unreachable: _validate_efa_registration rejects non-2D/3D first.
+        raise ValueError(
+            f"registration applies to 2D/3D shape data only; got n_dim={n_dim}."
+        )
+
+    record = SampleRecord(direction=direction, sign=choice)
+    if return_extras:
+        return np.hstack(out_rows + extras), record
+    return np.hstack(out_rows), record
+
+
+def _efa_polar_frame_register(cos_rows, sin_rows, m1, scale_method):
+    """``align_parameter=False``: rotate the codomain by the polar factor of ``M1``.
+
+    The parameterization is kept; every harmonic ``k >= 1`` becomes
+    ``R C_k / scale`` with ``R`` from :func:`first_order_polar_frame`, and
+    the offsets (index 0) hold 0.
+    """
+    n_dim = len(cos_rows)
+    rotation, sigma = first_order_polar_frame(
+        m1,
+        size_tol=negligible_size(
+            [row[1:] for row in cos_rows] + [row[1:] for row in sin_rows]
+        ),
+    )
+    if scale_method is None:
+        scale_method = "semi_major_axis" if n_dim == 2 else "ellipse_area"
+    if scale_method == "semi_major_axis":
+        s = sigma[0]
+    else:  # "ellipse_area"
+        s = np.sqrt(np.pi * sigma[0] * sigma[1])
+    cos = rotation @ np.array([row[1:] for row in cos_rows]) / s
+    sin = rotation @ np.array([row[1:] for row in sin_rows]) / s
+    rows = []
+    for d in range(n_dim):
+        rows.append(np.append(0.0, cos[d]))
+        rows.append(np.append(0.0, sin[d]))
+    return np.hstack(rows)
+
+
+def _normalize_efa_2d(
+    an,
+    bn,
+    cn,
+    dn,
+    keep_start_point=False,
+    scale_method=None,
+    sign_method="parameter",
+    flip=None,
+    sign_axes=None,
+    sign_tol=_SIGN_TOL,
+):
+    """Normalize Fourier coefficients.
+
+    ``scale_method`` accepts the legacy values ``"area"`` /
+    ``"semi_major_axis"``; ``None`` resolves to ``"semi_major_axis"``.
+    ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
+    ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
+    major axis, and
+    ``flip`` (validated signs or ``None``) applies the half turn after it
+    (see :class:`EllipticFourierAnalysis`).
+
+    Todo:
+        - [ ] Procrustes alignment -> in coordinate values?
+
+    Returns
+    -------
+    An, Bn, Cn, Dn : np.ndarray
+        Normalized coefficient arrays (the offset, which holds 0, then the
+        harmonics).
+    psi : float
+        Orientation (phase) of the 1st ellipse in radians.
+    scale : float
+        Scaling factor. semi-major axis length, or area of the 1st ellipse.
+    choice : SignChoice or None
+        How ``sign_method`` chose the end of the major axis (``None`` with
+        ``keep_start_point``).
+    """
+    a1 = an[1]
+    b1 = bn[1]
+    c1 = cn[1]
+    d1 = dn[1]
+
+    theta = 0.5 * np.arctan2(2 * (a1 * b1 + c1 * d1), a1**2 + c1**2 - b1**2 - d1**2)
+
+    [[a_s, b_s], [c_s, d_s]] = np.array([[a1, b1], [c1, d1]]).dot(
+        rotation_matrix_2d(theta)
+    )
+    s1 = a_s**2 + c_s**2
+    s2 = b_s**2 + d_s**2
+
+    if s1 < s2:
+        if theta < 0:
+            theta = theta + np.pi / 2
+        else:
+            theta = theta - np.pi / 2
+
+    cos_th = np.cos(theta)
+    sin_th = np.sin(theta)
+    a_s = a1 * cos_th + b1 * sin_th
+    c_s = c1 * cos_th + d1 * sin_th
+    semi_major = np.sqrt(a_s**2 + c_s**2)
+    if semi_major <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:]]):
+        raise ValueError(
+            "Degenerate first harmonic (negligible against the higher "
+            "harmonics); cannot register. Use registration='moment' or None."
+        )
+
+    norm_method = scale_method
+    if norm_method is None:
+        norm_method = "semi_major_axis"
+
+    if norm_method == "semi_major_axis":
+        scale = semi_major
+    else:  # "area"
+        b_s = -a1 * sin_th + b1 * cos_th
+        d_s = -c1 * sin_th + d1 * cos_th
+        semi_minor = np.sqrt(b_s**2 + d_s**2)
+        if _is_segment(semi_major, semi_minor):
+            raise ValueError(_zero_area_message(semi_minor / semi_major))
+        scale = np.sqrt(np.pi * semi_major * semi_minor)
+
+    psi = np.arctan2(c_s, a_s)
+
+    def _register(theta, psi):
+        coef_norm_list = []
+        r_psi = rotation_matrix_2d(-psi)
+        for n in range(1, len(an)):
+            r_ntheta = rotation_matrix_2d(n * theta)
+            coef_orig = np.array([[an[n], bn[n]], [cn[n], dn[n]]])
+            coef_norm_tmp = (1 / scale) * np.dot(np.dot(r_psi, coef_orig), r_ntheta)
+            coef_norm_list.append(coef_norm_tmp.reshape(-1))
+
+        coef_norm = np.stack(coef_norm_list)
+        # Index 0, the offsets, holds 0: registration removes translation.
+        return tuple(np.append(0.0, coef_norm[:, j]) for j in range(4))
+
+    choice = None
+    if keep_start_point:
+        theta = 0
+    else:
+        # The residual group of degree 1: the identity and the half turn
+        # (codomain -I, start point moved by pi), which takes the other end
+        # of the major axis.
+        scores = {
+            "parameter": [shift_score(theta), shift_score(theta + np.pi)],
+            "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
+        }
+        if sign_method == "shape":
+            An, Bn, Cn, Dn = _register(theta, psi)
+            mat = np.array([np.append(An, Bn), np.append(Cn, Dn)])
+            scores["shape"] = shape_choice(
+                lambda refine: _efa_shape_chunks(mat, refine),
+                [[1.0, 1.0], [-1.0, -1.0]],
+                tol=sign_tol,
+                axes=sign_axes,
+            )
+        choice = choose_candidate(scores, sign_route(sign_method))
+        half_turns = int(choice.index == 1)
+        if flip is not None and flip[0] < 0:
+            half_turns += 1
+        if half_turns % 2:
+            theta = theta + np.pi
+            psi = math.remainder(psi + np.pi, 2.0 * np.pi)
+
+    An, Bn, Cn, Dn = _register(theta, psi)
+    return An, Bn, Cn, Dn, psi, scale, choice
+
+
+def _normalize_efa_3d(
+    an,
+    bn,
+    cn,
+    dn,
+    en,
+    fn,
+    scale_method=None,
+    sign_method="parameter",
+    flip=None,
+    sign_axes=None,
+    sign_tol=_SIGN_TOL,
+    reversal=False,
+):
+    """Normalize 3D EFA coefficients.
+
+    ``scale_method`` accepts the legacy values ``"area"`` /
+    ``"semi_major_axis"``; ``None`` resolves to ``"area"``.
+    ``sign_method`` (``"parameter"``, ``"codomain"`` or ``"shape"``, with
+    ``sign_axes`` and ``sign_tol``) chooses between the two ends of the
+    major axis, keeping the running direction unless ``reversal`` also
+    offers the two elements that turn the curve over, and ``flip``
+    (validated signs or ``None``) applies its element after it (see
+    :class:`EllipticFourierAnalysis`).
+
+    Applies the 3-step normalization algorithm:
+    1. Rescaling by a scale factor determined by ``scale_method``
+       (``None`` resolves to ``"area"`` for 3D):
+
+       - ``"area"``: ``scale = sqrt(pi * a1 * b1)``
+       - ``"semi_major_axis"``: ``scale = a1``
+
+    2. Reorientation by the 1st harmonic's frame
+    3. Phase shift using the 1st harmonic's phase angle
+
+    Parameters
+    ----------
+    an, bn, cn, dn, en, fn : np.ndarray of shape (n_harmonics+1,)
+        Raw Fourier coefficient arrays. Index 0 is the offset.
+
+    Returns
+    -------
+    An, Bn, Cn, Dn, En, Fn : np.ndarray of shape (n_harmonics+1,)
+        Normalized coefficient arrays.
+    alpha, beta, gamma : float
+        ZXZ Euler angles of the 1st harmonic ellipse.
+    phi : float
+        Phase angle of the 1st harmonic ellipse.
+    scale : float
+        Scaling factor. ``sqrt(pi * a1 * b1)`` when ``scale_method="area"``,
+        or ``a1`` when ``scale_method="semi_major_axis"``.
+    choice : SignChoice
+        How ``sign_method`` chose the end of the major axis.
+
+    Notes
+    -----
+    :class:`EllipticFourierAnalysis` with ``return_transform=True`` in 3D
+    appends these five values to its output in the order
+    ``[alpha, beta, gamma, phi, scale]``.
+    """
+    # Extract geometric parameters of the 1st harmonic
+    phi1, a1, b1, frame1 = _ellipse_frame_3d(an[1], bn[1], cn[1], dn[1], en[1], fn[1])
+    alpha1, beta1, gamma1 = _ellipse_euler_zxz(frame1)
+
+    # Handle degenerate 1st harmonic
+    if a1 <= negligible_size([an[1:], bn[1:], cn[1:], dn[1:], en[1:], fn[1:]]):
+        raise ValueError(
+            "Degenerate first harmonic (negligible against the higher "
+            "harmonics); cannot register. Use registration='moment' or None."
+        )
+
+    # 1. Rescaling
+    norm_method = scale_method
+    if norm_method is None:
+        norm_method = "area"
+
+    if norm_method == "semi_major_axis":
+        scale = a1
+    else:
+        # Area-based (Godefroy et al. 2012)
+        if _is_segment(a1, b1):
+            raise ValueError(_zero_area_message(b1 / a1))
+        area1 = np.pi * a1 * b1
+        scale = np.sqrt(area1)
+
+    # 2. Reorientation matrix (Omega1_inv = Omega1^T). The frame built from
+    # the coefficients is applied as it is; rebuilding it from the Euler
+    # angles loses precision near beta = 0 or pi.
+    Omega1 = frame1
+
+    def _register(Omega1, phi1):
+        Omega1_inv = Omega1.T
+        n_harmonics = len(an) - 1
+        An = np.empty_like(an)
+        Bn = np.empty_like(bn)
+        Cn = np.empty_like(cn)
+        Dn = np.empty_like(dn)
+        En = np.empty_like(en)
+        Fn = np.empty_like(fn)
+
+        # Index 0, the offsets, holds 0: registration removes translation.
+        for coef in (An, Bn, Cn, Dn, En, Fn):
+            coef[0] = 0.0
+
+        for k in range(1, n_harmonics + 1):
+            # Build 3x2 coefficient matrix
+            # C_k = [[an_k, bn_k], [cn_k, dn_k], [en_k, fn_k]]
+            C_k = np.array(
+                [
+                    [an[k], bn[k]],
+                    [cn[k], dn[k]],
+                    [en[k], fn[k]],
+                ]
+            )
+
+            # 3. Phase rotation uses k*phi1 for harmonic k
+            # Removing phase phi1 means substituting t -> t + phi1:
+            #   new_xc = xc*cos(k*phi1) + xs*sin(k*phi1)
+            #   new_xs = -xc*sin(k*phi1) + xs*cos(k*phi1)
+            # In matrix form: C_k @ R(-k*phi1) where R is the standard
+            # rotation matrix
+            angle_k = k * phi1
+            cos_k = np.cos(angle_k)
+            sin_k = np.sin(angle_k)
+            R_phase_k = np.array(
+                [
+                    [cos_k, sin_k],
+                    [-sin_k, cos_k],
+                ]
+            )
+
+            # Apply: C'_k = (1/scale) * Omega1_inv @ C_k @ R_phase_k
+            C_norm = (1.0 / scale) * Omega1_inv @ C_k @ R_phase_k
+
+            An[k] = C_norm[0, 0]
+            Bn[k] = C_norm[0, 1]
+            Cn[k] = C_norm[1, 0]
+            Dn[k] = C_norm[1, 1]
+            En[k] = C_norm[2, 0]
+            Fn[k] = C_norm[2, 1]
+        return An, Bn, Cn, Dn, En, Fn
+
+    # The residual group of degree 1: the identity and the half turn about
+    # the normal (start point moved by pi), which takes the other end of
+    # the major axis, and with ``reversal`` the two that turn the curve
+    # over (the parameter reversed).
+    patterns = residual_patterns(3, reversal=reversal)
+    scores = {
+        "parameter": parameter_scores(phi1, patterns),
+        "codomain": [np.trace(Omega1 @ np.diag(g)) for g in patterns],
+    }
+    if sign_method == "shape":
+        An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
+        mat = np.array([np.append(An, Bn), np.append(Cn, Dn), np.append(En, Fn)])
+        scores["shape"] = shape_choice(
+            lambda refine: _efa_shape_chunks(mat, refine),
+            patterns,
+            tol=sign_tol,
+            axes=sign_axes,
+        )
+    choice = choose_candidate(scores, sign_route(sign_method))
+    # The element with codomain signs S, the choice's and then ``flip``'s:
+    # Omega1 -> Omega1 S, the start point moved by pi, and the parameter
+    # reversed.
+    element = patterns[choice.index]
+    if flip is not None:
+        element = element * np.asarray(flip, dtype=float)
+    shift, reverse = flip_parts(element)
+    if choice.index or flip is not None:
+        Omega1 = Omega1 @ np.diag(element)
+        if shift:
+            phi1 = math.remainder(phi1 + np.pi, 2.0 * np.pi)
+        alpha1, beta1, gamma1 = _ellipse_euler_zxz(Omega1)
+
+    An, Bn, Cn, Dn, En, Fn = _register(Omega1, phi1)
+
+    if reverse:  # t -> -t: the sine coefficients change sign
+        Bn[1:], Dn[1:], Fn[1:] = -Bn[1:], -Dn[1:], -Fn[1:]
+
+    return An, Bn, Cn, Dn, En, Fn, alpha1, beta1, gamma1, phi1, scale, choice
 
 
 ###########################################################
