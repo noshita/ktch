@@ -90,7 +90,7 @@ fig.show()
 ## 3D EFA without normalization
 
 ```{code-cell} ipython3
-efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3, registration=None)
+efa = EllipticFourierAnalysis(n_harmonics=20, n_dim=3, invariant_to=())
 ```
 
 ```{code-cell} ipython3

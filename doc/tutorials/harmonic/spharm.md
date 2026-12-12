@@ -150,8 +150,8 @@ fig.show()
 ## SPHARM Analysis
 
 ```{code-cell} ipython3
-# registration=None keeps raw coefficients for overlaying the original
-spharm_analysis = SphericalHarmonicAnalysis(n_harmonics=10, registration=None)
+# invariant_to=() keeps raw coefficients for overlaying the original
+spharm_analysis = SphericalHarmonicAnalysis(n_harmonics=10, invariant_to=())
 X_transform = spharm_analysis.fit_transform([arr_surf], theta_phi=[xyz2spherical(arr_para)])
 ```
 

@@ -91,10 +91,10 @@ Earlier versions of ktch did, and it never changed a correctly built frame.
 
 ### General Codomain Dimension
 
-The same expansion applies to data of any codomain dimension $D$ with `registration=None`.
+The same expansion applies to data of any codomain dimension $D$ with `invariant_to=()`, which removes nothing.
 Here `t` plays the role of the parameterization, analogous to `r_theta` in DHA and `theta_phi` in SPHARM.
 For $D \in \{2, 3\}$ (spatial shape coordinates) `t` defaults to automatic arc-length parameterization.
-For $D=1$ or $D>3$ the codomain holds non-shape data, `t` is required and should be derived from the corresponding shape, onto which the data is then mapped.
+For $D=1$ or $D>3$ the codomain holds non-shape data, `t` is required and should be derived from the corresponding shape, onto which the data is then mapped (`parameterization="precomputed"` states it).
 
 ## Spherical Harmonic Analysis
 
@@ -216,6 +216,46 @@ All of these describe the same shape.
 Registration picks one representative of each such family, a canonical form, and distances between registered coefficients then compare shapes rather than poses or parameterizations.
 The same holds for 3D curves, where $C_n$ is $3 \times 2$, for disk harmonics, whose parameter disk can be rotated or reflected, and for spherical harmonics, where a rotation of the parameter sphere mixes the coefficients within each degree.
 
+### What registration removes
+
+The groups of transformations that registration can remove are named after what they do to the specimen.
+`"translation"`, `"rotation"` and `"scale"` move it in space, and `"reflection"` mirrors it.
+`"parameter_rotation"` and `"parameter_reflection"` change its parameterization and leave it in place.
+The first moves the start point of a curve or turns the parameter disk or sphere, and the second traces a curve the other way or reflects the disk or the sphere.
+A group is removed when moving the input by any of its elements leaves the output unchanged.
+
+The groups that move the specimen combine into the levels that statistical shape analysis names (Dryden and Mardia 2016):
+
+| `invariant_to` | removed | level |
+|---|---|---|
+| `()` | nothing | configuration |
+| `("translation",)` | position | centred configuration |
+| `("translation", "scale")` | position and size | pre-shape |
+| `("translation", "rotation")` | position and orientation | size-and-shape |
+| `("translation", "rotation", "scale")` | position, orientation and size | shape |
+
+Rotation and size are taken about a point that moves with the specimen, the centroid given by the constant term, and removing position moves that point to the origin.
+Removing orientation or size while keeping position is not implemented, and `"reflection"`, which would give the reflection shape, is reserved.
+The parameter groups add to these levels where the parameter domain allows it.
+
+The first three levels need no registration method, since centring and dividing by a size are unique.
+A pre-shape keeps the orientation: rotating the input rotates the output.
+Removing rotation or a parameter group needs a method, which `registration` chooses.
+A group left out of `invariant_to` changes the output by a fixed rule, or moves it among the finite set of candidates that the first order leaves open (see below).
+For example, leaving `"parameter_reflection"` out keeps the direction of each 2D outline, and the same outline traced the other way gives coefficients whose sines are negated.
+
+The default, `invariant_to="auto"`, lets the other arguments decide, as before `invariant_to` existed.
+It treats 2D and 3D data as spatial coordinates and registers them by the first order, which SPHARM has for 3D data only.
+With the defaults, this removes position, orientation and size, and in 2D also the direction.
+For other data, such as colour values along an outline, set `invariant_to` and `parameterization` explicitly.
+
+Invariance holds for the map from the parameterized input to its coefficients.
+It is invariance of the shape only where the parameterization is unique up to the rotations and reflections of its domain.
+Arc length is, while the area-preserving parameterization of SPHARM leaves more freedom than any registration of coefficients removes.
+
+`scale_method` names the size that is divided out: the semi-major axis or the area of the first-order ellipse, the volume of the first-order ellipsoid, or the centroid size, the norm of the non-constant coefficients.
+Each measure works with each method, and without one.
+
 ### First-order registration
 
 The first harmonic $C_1$ maps the unit circle onto an ellipse, and its singular value decomposition $C_1 = U \Sigma V^\top$ reads the ellipse directly.
@@ -330,6 +370,7 @@ ktch provides built-in plot functions for these visualizations; see {doc}`visual
 ## References
 
 - Kuhl, F. P., & Giardina, C. R. (1982). Elliptic Fourier features of a closed contour. Computer Graphics and Image Processing, 18(3), 236-258.
+- Dryden, I. L., & Mardia, K. V. (2016). Statistical Shape Analysis: With Applications in R (2nd ed.). John Wiley & Sons.
 - Crampton, J. S. (1995). Elliptic Fourier shape analysis of fossil bivalves. Lethaia, 28(2), 147-158.
 - Godefroy, J. E., Bornert, F., Gros, C. I., & Constantinesco, A. (2012). Elliptical Fourier descriptors for contours in three dimensions: A new tool for morphometrical analysis in biology. Comptes Rendus Biologies, 335(3), 205-213. https://doi.org/10.1016/j.crvi.2011.12.004
 - Shen, L., & Makedon, F. (2006). Spherical mapping for processing of 3D closed surfaces. Image and Vision Computing, 24(7), 743-761.

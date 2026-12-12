@@ -142,8 +142,8 @@ X = data.vertices
 ## Disk Harmonic Analysis
 
 ```{code-cell} ipython3
-# registration=None keeps raw coefficients for overlaying the original
-dha = DiskHarmonicAnalysis(n_harmonics=15, n_dim=3, registration=None)
+# invariant_to=() keeps raw coefficients for overlaying the original
+dha = DiskHarmonicAnalysis(n_harmonics=15, n_dim=3, invariant_to=())
 ```
 
 ```{code-cell} ipython3
