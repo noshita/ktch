@@ -23,10 +23,10 @@ from ktch.harmonic import (
     xyz2spherical,
 )
 from ktch.harmonic._disk_harmonic_analysis import (
+    DiskHarmonicRegistration,
     _disk_harm_basis_matrix,
-    _DiskHarmonicRegistration,
 )
-from ktch.harmonic._elliptic_fourier_analysis import _EllipticFourierRegistration
+from ktch.harmonic._elliptic_fourier_analysis import EllipticFourierRegistration
 from ktch.harmonic._registration import removed_groups
 from ktch.harmonic._spherical_harmonic_analysis import _real_sph_harm_basis_matrix
 from ktch.registration._invariance import GROUPS
@@ -507,8 +507,8 @@ class TestRegistrationClasses:
     def test_identity(self, family, n_dim, groups):
         X, params = _inputs(family, n_dim)
         cls = {
-            "efa": _EllipticFourierRegistration,
-            "dha": _DiskHarmonicRegistration,
+            "efa": EllipticFourierRegistration,
+            "dha": DiskHarmonicRegistration,
             "sph": SphericalHarmonicRegistration,
         }[family]
         with warnings.catch_warnings():

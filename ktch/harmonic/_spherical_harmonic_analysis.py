@@ -286,6 +286,9 @@ class SphericalHarmonicAnalysis(
 
     """
 
+    # The name of the method argument, which messages use.
+    _method_param = "registration"
+
     def __init__(
         self,
         n_harmonics=10,
@@ -686,11 +689,11 @@ class SphericalHarmonicRegistration(_BaseHarmonicRegistration):
     scale : bool, default=True
         Whether registration removes size (shape space) or keeps it (form
         space). Ignored when the resolved method is ``None``.
-    scale_method : {None, "semi_major_axis", "ellipsoid_volume", \
-"centroid_size"}, default=None
-        Size measure when the size is removed, with any method or without
-        one. ``None`` resolves to the method default (``"first_order"``:
-        ``"semi_major_axis"``; ``"moment"`` and no method:
+    scale_method : str or None, default=None
+        Size measure when the size is removed; one of ``"semi_major_axis"``,
+        ``"ellipsoid_volume"``, ``"centroid_size"``, or ``None``, with any
+        method or without one. ``None`` resolves to the method default
+        (``"first_order"``: ``"semi_major_axis"``; ``"moment"`` and no method:
         ``"centroid_size"``). The first-order measures read the semi-axes of
         the degree-1 ellipsoid, the volume as its cube root;
         ``"centroid_size"`` is the norm of the non-constant coefficients.
@@ -1107,7 +1110,7 @@ def _spharm_invariance(est, method, l_max):
     ``l_max`` the degree ``"auto"`` reads. The values are checked first, in
     the order :func:`validate_registration` checks them.
     """
-    validate_method_name(method, allow_auto=True)
+    validate_method_name(method, allow_auto=True, param=est._method_param)
     validate_values(
         sign_method=est.sign_method,
         sign_axes=est.sign_axes,
@@ -1118,6 +1121,7 @@ def _spharm_invariance(est, method, l_max):
     )
     return resolve_invariance(
         est.invariant_to,
+        param=est._method_param,
         domain="sphere",
         n_dim=est.n_dim,
         method=method,
@@ -1147,6 +1151,7 @@ def _validate_spharm_registration(est, invariance):
         flip=est.flip,
         allow_flip_index=True,
         reversal=invariance.reversal,
+        param=est._method_param,
     )
     if "scale" in invariance.removed and est.scale_method not in _SCALE_METHODS:
         raise ValueError(
@@ -1155,15 +1160,16 @@ def _validate_spharm_registration(est, invariance):
         )
     if method == "moment" and invariance.sign_method == "parameter" and est.n_dim != 3:
         raise ValueError(
-            "sign_method='parameter' with registration='moment' keeps the "
-            "frame of align_parameter=False, which SPHARM has for n_dim=3 "
+            f"sign_method='parameter' with {est._method_param}='moment' keeps "
+            "the frame of align_parameter=False, which SPHARM has for n_dim=3 "
             "only. Use sign_method='shape' or 'codomain'."
         )
     if method == "first_order" and est.n_dim != 3:
+        param = est._method_param
         raise ValueError(
-            "registration='first_order' for SPHARM requires n_dim=3 (the "
-            "l=1 ellipsoid spans a full 3D frame). Use registration="
-            "'moment' or None for n_dim=2."
+            f"{param}='first_order' for SPHARM requires n_dim=3 (the l=1 "
+            f"ellipsoid spans a full 3D frame). Use {param}='moment' or None "
+            "for n_dim=2."
         )
 
 

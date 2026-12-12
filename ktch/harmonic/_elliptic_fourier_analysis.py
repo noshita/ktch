@@ -392,6 +392,9 @@ class EllipticFourierAnalysis(
         "semi_major_axis": "semi_major_axis",
     }
 
+    # The name of the method argument, which messages use.
+    _method_param = "registration"
+
     def __init__(
         self,
         n_harmonics: int = 20,
@@ -506,10 +509,6 @@ class EllipticFourierAnalysis(
         """The method the kernel runs, ``"auto"`` and ``invariant_to`` resolved."""
         return self._resolve_registration()[0].method
 
-    def _validate_registration(self, invariance, scale_method, return_extras):
-        """Validate effective registration settings; raise on bad combos."""
-        _validate_efa_registration(self, invariance, scale_method, return_extras)
-
     def fit(self, X, y=None):
         """Fit the model (no-op for stateless transformer).
 
@@ -605,7 +604,7 @@ class EllipticFourierAnalysis(
 
         # Resolve + validate registration early.
         invariance, scale_method, return_extras = self._resolve_registration()
-        self._validate_registration(invariance, scale_method, return_extras)
+        _validate_efa_registration(self, invariance, scale_method, return_extras)
 
         check_parameterization(
             self.parameterization,
@@ -778,7 +777,7 @@ class EllipticFourierAnalysis(
             raw_rows.append(np.append(0.0, _sse(diffs[:, d], dt, n_harmonics)))
 
         invariance, scale_method, return_extras = self._resolve_registration()
-        self._validate_registration(invariance, scale_method, return_extras)
+        _validate_efa_registration(self, invariance, scale_method, return_extras)
         return _register_efa(
             np.hstack(raw_rows), invariance, self, scale_method, return_extras
         )
@@ -907,18 +906,73 @@ class EllipticFourierAnalysis(
         return feature_names
 
 
-class _EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
-    """Registration of flat EFA coefficient vectors.
+class EllipticFourierRegistration(OneToOneFeatureMixin, _BaseRegistration):
+    """Registration of elliptic Fourier coefficients.
 
     The registration that :class:`EllipticFourierAnalysis` applies, as a step
     of its own: ``EllipticFourierAnalysis(registration=m, **kw)`` gives the
     output of ``EllipticFourierAnalysis(registration=None)`` followed by this
-    class with ``method=m`` and the same ``kw``. The parameters are those of
-    :class:`EllipticFourierAnalysis`, with ``method`` for ``registration``
-    and without the deprecated ``norm``, ``norm_method`` and
-    ``return_orientation_scale``; ``return_transform=True`` raises
-    ``NotImplementedError``. ``n_harmonics`` is inferred from the input
-    width, ``2 * n_dim * (n_harmonics + 1)``.
+    class with ``method=m`` and the same ``kw``. It maps flat coefficient
+    vectors to registered ones in the same layout. ``n_harmonics`` is
+    inferred from the input width, ``2 * n_dim * (n_harmonics + 1)``.
+
+    Parameters
+    ----------
+    n_dim : int, default=2
+        Codomain dimension of the outlines.
+    method : {"auto", None, "first_order", "moment"}, default="auto"
+        Registration method: ``registration`` of :class:`EllipticFourierAnalysis`.
+    scale : bool, default=True
+        Whether registration removes the size.
+    scale_method : str or None, default=None
+        Size measure; see :class:`EllipticFourierAnalysis`.
+    align_parameter : bool, default=True
+        Whether ``"first_order"`` aligns the parameter domain as well as the
+        codomain; see :class:`EllipticFourierAnalysis`.
+    reflect : bool, default=False
+        Reserved; ``True`` raises ``NotImplementedError``.
+    return_transform : bool, default=False
+        Reserved; ``True`` raises ``NotImplementedError``.
+    n_jobs : int, default=None
+        Number of parallel jobs over samples.
+    verbose : int, default=0
+        Verbosity level.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes; see :class:`EllipticFourierAnalysis`.
+    reversal : {"auto", "never", "align"}, default="auto"
+        Whether ``"first_order"`` may reverse the parameterization; see
+        :class:`EllipticFourierAnalysis`.
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
+        How the element of the residual group is chosen; see
+        :class:`EllipticFourierAnalysis`.
+    sign_axes : sequence of int or None, default=None
+        The axes whose skewness ``sign_method="shape"`` makes positive, in
+        the order it tries them.
+    flip : None or sequence of int, default=None
+        An element of the residual group applied after ``sign_method``.
+
+    Attributes
+    ----------
+    n_features_in_ : int
+        Number of features seen during ``fit``.
+
+    See Also
+    --------
+    EllipticFourierAnalysis : The descriptor whose registration this is.
+
+    Examples
+    --------
+    >>> from ktch.datasets import load_outline_mosquito_wings
+    >>> from ktch.harmonic import (
+    ...     EllipticFourierAnalysis,
+    ...     EllipticFourierRegistration,
+    ... )
+    >>> coords = load_outline_mosquito_wings().coords[:4]
+    >>> efa = EllipticFourierAnalysis(n_harmonics=10, registration=None)
+    >>> raw = efa.fit_transform(coords)
+    >>> registered = EllipticFourierRegistration().fit_transform(raw)
+    >>> registered.shape
+    (4, 44)
     """
 
     def __init__(
@@ -1023,7 +1077,7 @@ def _efa_invariance(est, method, scale, scale_method):
     checked first, in the order :func:`_validate_efa_registration` checks
     them.
     """
-    validate_method_name(method, allow_auto=True)
+    validate_method_name(method, allow_auto=True, param=est._method_param)
     if scale_method not in _SCALE_METHODS:
         raise ValueError(
             f"scale_method must be one of "
@@ -1039,6 +1093,7 @@ def _efa_invariance(est, method, scale, scale_method):
     )
     return resolve_invariance(
         est.invariant_to,
+        param=est._method_param,
         domain="circle",
         n_dim=est.n_dim,
         method=method,
@@ -1069,10 +1124,11 @@ def _validate_efa_registration(est, invariance, scale_method, return_extras):
     validate_sign_method(
         invariance.sign_method, method, align_parameter=est.align_parameter
     )
+    param = est._method_param
     if est.n_dim not in (2, 3):
         raise ValueError(
-            f"registration='{method}' applies to 2D/3D shape data only; "
-            f"got n_dim={est.n_dim}. Use registration=None for non-shape "
+            f"{param}='{method}' applies to 2D/3D shape data only; "
+            f"got n_dim={est.n_dim}. Use {param}=None for non-shape "
             "data (normalization of n-D fields belongs to a separate "
             "interface)."
         )
@@ -1085,7 +1141,9 @@ def _validate_efa_registration(est, invariance, scale_method, return_extras):
     validate_flip(
         est.flip, method, n_dim=est.n_dim, align_parameter=est.align_parameter
     )
-    validate_reversal(invariance.reversal, method, align_parameter=est.align_parameter)
+    validate_reversal(
+        invariance.reversal, method, align_parameter=est.align_parameter, param=param
+    )
     # A method divides by any size measure (_register_efa); the columns of
     # return_transform report the measures of first_order only.
     allowed = _SCALE_METHODS_BY_REGISTRATION[method]
@@ -1214,7 +1272,7 @@ def _register_efa_coef(
     """Register one flat EFA coefficient vector with the resolved ``method``.
 
     The kernel of :class:`EllipticFourierAnalysis` and
-    :class:`_EllipticFourierRegistration`. ``coef_flat`` holds, per axis,
+    :class:`EllipticFourierRegistration`. ``coef_flat`` holds, per axis,
     ``[cos_0..cos_n, sin_0..sin_n]``, with the offsets at the cosine index 0.
 
     Returns
@@ -1377,7 +1435,6 @@ def _normalize_efa_2d(
     bn,
     cn,
     dn,
-    keep_start_point=False,
     scale_method=None,
     sign_method="parameter",
     flip=None,
@@ -1406,9 +1463,8 @@ def _normalize_efa_2d(
         Orientation (phase) of the 1st ellipse in radians.
     scale : float
         Scaling factor. semi-major axis length, or area of the 1st ellipse.
-    choice : SignChoice or None
-        How ``sign_method`` chose the end of the major axis (``None`` with
-        ``keep_start_point``).
+    choice : SignChoice
+        How ``sign_method`` chose the end of the major axis.
     """
     a1 = an[1]
     b1 = bn[1]
@@ -1469,33 +1525,29 @@ def _normalize_efa_2d(
         # Index 0, the offsets, holds 0: registration removes translation.
         return tuple(np.append(0.0, coef_norm[:, j]) for j in range(4))
 
-    choice = None
-    if keep_start_point:
-        theta = 0
-    else:
-        # The residual group of degree 1: the identity and the half turn
-        # (codomain -I, start point moved by pi), which takes the other end
-        # of the major axis.
-        scores = {
-            "parameter": [shift_score(theta), shift_score(theta + np.pi)],
-            "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
-        }
-        if sign_method == "shape":
-            An, Bn, Cn, Dn = _register(theta, psi)
-            mat = np.array([np.append(An, Bn), np.append(Cn, Dn)])
-            scores["shape"] = shape_choice(
-                lambda refine: _efa_shape_chunks(mat, refine),
-                [[1.0, 1.0], [-1.0, -1.0]],
-                tol=sign_tol,
-                axes=sign_axes,
-            )
-        choice = choose_candidate(scores, sign_route(sign_method))
-        half_turns = int(choice.index == 1)
-        if flip is not None and flip[0] < 0:
-            half_turns += 1
-        if half_turns % 2:
-            theta = theta + np.pi
-            psi = math.remainder(psi + np.pi, 2.0 * np.pi)
+    # The residual group of degree 1: the identity and the half turn
+    # (codomain -I, start point moved by pi), which takes the other end
+    # of the major axis.
+    scores = {
+        "parameter": [shift_score(theta), shift_score(theta + np.pi)],
+        "codomain": [2.0 * np.cos(psi), -2.0 * np.cos(psi)],
+    }
+    if sign_method == "shape":
+        An, Bn, Cn, Dn = _register(theta, psi)
+        mat = np.array([np.append(An, Bn), np.append(Cn, Dn)])
+        scores["shape"] = shape_choice(
+            lambda refine: _efa_shape_chunks(mat, refine),
+            [[1.0, 1.0], [-1.0, -1.0]],
+            tol=sign_tol,
+            axes=sign_axes,
+        )
+    choice = choose_candidate(scores, sign_route(sign_method))
+    half_turns = int(choice.index == 1)
+    if flip is not None and flip[0] < 0:
+        half_turns += 1
+    if half_turns % 2:
+        theta = theta + np.pi
+        psi = math.remainder(psi + np.pi, 2.0 * np.pi)
 
     An, Bn, Cn, Dn = _register(theta, psi)
     return An, Bn, Cn, Dn, psi, scale, choice

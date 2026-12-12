@@ -18,7 +18,9 @@
    :template: base.rst
 
    harmonic.DiskHarmonicAnalysis
+   harmonic.DiskHarmonicRegistration
    harmonic.EllipticFourierAnalysis
+   harmonic.EllipticFourierRegistration
    harmonic.SphericalHarmonicAnalysis
    harmonic.SphericalHarmonicRegistration
 ```

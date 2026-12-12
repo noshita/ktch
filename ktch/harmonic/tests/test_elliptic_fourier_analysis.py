@@ -14,21 +14,23 @@ from numpy.testing import (
 )
 from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
+from sklearn.utils.estimator_checks import parametrize_with_checks
 
 from ktch.datasets import load_outline_mosquito_wings
 from ktch.harmonic import (
     EllipticFourierAnalysis,
+    EllipticFourierRegistration,
     orient_counterclockwise,
     rotation_matrix_2d,
 )
 from ktch.harmonic._elliptic_fourier_analysis import (
     _compute_ellipse_geometry_3d,
     _ellipse_frame_3d,
-    _EllipticFourierRegistration,
     _normalize_efa_3d,
     rotation_matrix_3d_euler_zxz,
 )
 from ktch.harmonic._registration import SignChoice
+from ktch.harmonic.tests._helpers import as_descriptor_message, outcome
 
 EXPORT_DIR_FIGS = Path(".pytest_artifacts/figures/")
 EXPORT_DIR_FIGS.mkdir(exist_ok=True, parents=True)
@@ -3607,19 +3609,8 @@ class TestInverseTransformInputType:
 #
 
 
-def _outcome(fn):
-    """Output or error, with the warnings issued, of ``fn()``."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            result = fn()
-        except (ValueError, NotImplementedError) as err:
-            result = err
-    return result, [(w.category, str(w.message)) for w in caught]
-
-
 class TestEFARegistrationStep:
-    """``_EllipticFourierRegistration`` repeats the descriptor's registration."""
+    """``EllipticFourierRegistration`` repeats the descriptor's registration."""
 
     N_HARMONICS = 8
 
@@ -3640,17 +3631,17 @@ class TestEFARegistrationStep:
         raw = EllipticFourierAnalysis(
             n_harmonics=self.N_HARMONICS, n_dim=kw["n_dim"], registration=None
         ).fit_transform(X)
-        fused, fused_warnings = _outcome(
+        fused, fused_warnings = outcome(
             lambda: EllipticFourierAnalysis(
                 n_harmonics=self.N_HARMONICS, registration=method, **kw
             ).fit_transform(X)
         )
-        split, split_warnings = _outcome(
-            lambda: _EllipticFourierRegistration(method=method, **kw).fit_transform(raw)
+        split, split_warnings = outcome(
+            lambda: EllipticFourierRegistration(method=method, **kw).fit_transform(raw)
         )
         if isinstance(fused, Exception):
             assert type(split) is type(fused)
-            assert str(split) == str(fused)
+            assert as_descriptor_message(str(split)) == str(fused)
         else:
             assert_array_equal(split, fused)
         assert split_warnings == fused_warnings
@@ -3738,17 +3729,61 @@ class TestEFARegistrationStep:
         raw = EllipticFourierAnalysis(
             n_harmonics=self.N_HARMONICS, n_dim=n_dim, registration=None
         ).fit_transform(self._outlines(n_dim))
-        reg = _EllipticFourierRegistration(n_dim=n_dim, method=method)
+        reg = EllipticFourierRegistration(n_dim=n_dim, method=method)
         once = reg.fit_transform(raw)
         assert_allclose(reg.fit_transform(once), once, atol=1e-12)
 
     def test_infers_n_harmonics_from_the_width(self):
-        reg = _EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9)))
+        reg = EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9)))
         assert reg._n_harmonics == 8
         assert reg._resolved_method == "first_order"
         with pytest.raises(ValueError, match="Input width"):
-            _EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9 + 1)))
+            EllipticFourierRegistration(n_dim=3).fit(np.ones((2, 6 * 9 + 1)))
 
     def test_return_transform_is_reserved(self):
         with pytest.raises(NotImplementedError, match="return_transform"):
-            _EllipticFourierRegistration(return_transform=True).fit(np.ones((2, 36)))
+            EllipticFourierRegistration(return_transform=True).fit(np.ones((2, 36)))
+
+
+# EllipticFourierRegistration requires n_features == 2 * n_dim * (n_harmonics + 1).
+# sklearn checks use test data whose width violates this domain constraint,
+# so we xfail those checks.
+_WIDTH_REASON = (
+    "sklearn test data has n_features not equal to 2 * n_dim * (n_harmonics + 1)"
+)
+_EXPECTED_FAILURES = {
+    name: _WIDTH_REASON
+    for name in (
+        "check_dict_unchanged",
+        "check_dont_overwrite_parameters",
+        "check_dtype_object",
+        "check_estimators_dtypes",
+        "check_estimators_fit_returns_self",
+        "check_estimators_nan_inf",
+        "check_estimators_overwrite_params",
+        "check_estimators_pickle",
+        "check_f_contiguous_array_estimator",
+        "check_fit2d_1feature",
+        "check_fit2d_1sample",
+        "check_fit2d_predict1d",
+        "check_fit_check_is_fitted",
+        "check_fit_idempotent",
+        "check_fit_score_takes_y",
+        "check_methods_sample_order_invariance",
+        "check_methods_subset_invariance",
+        "check_n_features_in",
+        "check_pipeline_consistency",
+        "check_readonly_memmap_input",
+        "check_transformer_data_not_an_array",
+        "check_transformer_general",
+        "check_transformer_preserve_dtypes",
+    )
+}
+
+
+@parametrize_with_checks(
+    [EllipticFourierRegistration()],
+    expected_failed_checks=lambda estimator: _EXPECTED_FAILURES,
+)
+def test_sklearn_estimator_checks(estimator, check):
+    check(estimator)

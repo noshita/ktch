@@ -1440,7 +1440,7 @@ class TestSphericalHarmonicRegistration:
 
     def test_invalid_method(self):
         raw = self._raw_coeffs(2, seed=30, n_samples=1)
-        with pytest.raises(ValueError, match="registration must be one of"):
+        with pytest.raises(ValueError, match="method must be one of"):
             SphericalHarmonicRegistration(method="bogus").fit(raw)
 
     def test_bad_width_raises(self):

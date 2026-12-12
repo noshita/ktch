@@ -10,20 +10,21 @@ from numpy.testing import (
     assert_array_almost_equal,
     assert_array_equal,
 )
+from sklearn.utils.estimator_checks import parametrize_with_checks
 
+from ktch.harmonic import DiskHarmonicAnalysis, DiskHarmonicRegistration
 from ktch.harmonic._disk_harmonic_analysis import (
-    DiskHarmonicAnalysis,
     _calc_eigenvalues,
     _complex_to_real_coef,
     _cvt_dha_coef_to_list,
     _disk_harm_basis_matrix,
-    _DiskHarmonicRegistration,
     _first_order_frame,
     _real_to_complex_coef,
     disk_harm,
     xy2polar,
 )
 from ktch.harmonic._elliptic_fourier_analysis import rotation_matrix_2d
+from ktch.harmonic.tests._helpers import as_descriptor_message, outcome
 
 #
 #   Eigenvalue table
@@ -1524,19 +1525,8 @@ class TestDHASegmentFirstOrder:
 #
 
 
-def _outcome(fn):
-    """Output or error, with the warnings issued, of ``fn()``."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            result = fn()
-        except (ValueError, NotImplementedError) as err:
-            result = err
-    return result, [(w.category, str(w.message)) for w in caught]
-
-
 class TestDHARegistrationStep:
-    """``_DiskHarmonicRegistration`` repeats the descriptor's registration."""
+    """``DiskHarmonicRegistration`` repeats the descriptor's registration."""
 
     N_MAX = 4
 
@@ -1557,17 +1547,17 @@ class TestDHARegistrationStep:
         raw = DiskHarmonicAnalysis(
             n_harmonics=self.N_MAX, n_dim=kw["n_dim"], registration=None
         ).fit_transform(X, r_theta=r_theta)
-        fused, fused_warnings = _outcome(
+        fused, fused_warnings = outcome(
             lambda: DiskHarmonicAnalysis(
                 n_harmonics=self.N_MAX, registration=method, **kw
             ).fit_transform(X, r_theta=r_theta)
         )
-        split, split_warnings = _outcome(
-            lambda: _DiskHarmonicRegistration(method=method, **kw).fit_transform(raw)
+        split, split_warnings = outcome(
+            lambda: DiskHarmonicRegistration(method=method, **kw).fit_transform(raw)
         )
         if isinstance(fused, Exception):
             assert type(split) is type(fused)
-            assert str(split) == str(fused)
+            assert as_descriptor_message(str(split)) == str(fused)
         else:
             assert_array_equal(split, fused)
         assert split_warnings == fused_warnings
@@ -1656,23 +1646,56 @@ class TestDHARegistrationStep:
         raw = DiskHarmonicAnalysis(
             n_harmonics=self.N_MAX, n_dim=n_dim, registration=None
         ).fit_transform(X, r_theta=r_theta)
-        reg = _DiskHarmonicRegistration(n_dim=n_dim, method=method)
+        reg = DiskHarmonicRegistration(n_dim=n_dim, method=method)
         once = reg.fit_transform(raw)
         assert_allclose(reg.fit_transform(once), once, atol=1e-12)
 
     def test_infers_n_harmonics_from_the_width(self):
-        reg = _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 25)))
+        reg = DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 25)))
         assert reg._l_max == 4
         assert reg._resolved_method == "first_order"
         # "auto" leaves the input as it is without the n=1 modes or a 2D/3D
         # codomain.
         assert (
-            _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3)))._resolved_method
+            DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3)))._resolved_method
             is None
         )
         assert (
-            _DiskHarmonicRegistration(n_dim=1).fit(np.ones((2, 25)))._resolved_method
+            DiskHarmonicRegistration(n_dim=1).fit(np.ones((2, 25)))._resolved_method
             is None
         )
         with pytest.raises(ValueError, match="perfect square"):
-            _DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 24)))
+            DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 24)))
+
+
+# DiskHarmonicRegistration requires n_features == n_dim * (n_harmonics + 1)**2.
+# sklearn checks use test data whose width violates this domain constraint,
+# so we xfail those checks.
+_WIDTH_REASON = (
+    "sklearn test data has n_features not equal to n_dim * (n_harmonics + 1)**2"
+)
+_EXPECTED_FAILURES = {
+    name: _WIDTH_REASON
+    for name in (
+        "check_dtype_object",
+        "check_estimators_dtypes",
+        "check_estimators_fit_returns_self",
+        "check_estimators_overwrite_params",
+        "check_fit2d_1feature",
+        "check_fit2d_1sample",
+        "check_fit_check_is_fitted",
+        "check_fit_idempotent",
+        "check_n_features_in",
+        "check_n_features_in_after_fitting",
+        "check_positive_only_tag_during_fit",
+        "check_readonly_memmap_input",
+    )
+}
+
+
+@parametrize_with_checks(
+    [DiskHarmonicRegistration()],
+    expected_failed_checks=lambda estimator: _EXPECTED_FAILURES,
+)
+def test_sklearn_estimator_checks(estimator, check):
+    check(estimator)

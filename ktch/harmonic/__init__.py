@@ -18,9 +18,15 @@ The :mod:`ktch.harmonic` module implements harmonic-based morphometrics.
 
 # from ._polar_Fourier_analysis import PFA
 from ._canonical_form import canonical_form_report
-from ._disk_harmonic_analysis import DiskHarmonicAnalysis, disk_harm, xy2polar
+from ._disk_harmonic_analysis import (
+    DiskHarmonicAnalysis,
+    DiskHarmonicRegistration,
+    disk_harm,
+    xy2polar,
+)
 from ._elliptic_fourier_analysis import (
     EllipticFourierAnalysis,
+    EllipticFourierRegistration,
     orient_counterclockwise,
     rotation_matrix_2d,
 )
@@ -37,9 +43,11 @@ from ._spherical_harmonic_analysis import (
 __all__ = [
     "canonical_form_report",
     "DiskHarmonicAnalysis",
+    "DiskHarmonicRegistration",
     "disk_harm",
     "xy2polar",
     "EllipticFourierAnalysis",
+    "EllipticFourierRegistration",
     "flip_distances",
     "orient_counterclockwise",
     "rotation_matrix_2d",

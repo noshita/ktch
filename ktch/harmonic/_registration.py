@@ -363,6 +363,7 @@ def validate_registration(
     normal_axis_kept=False,
     reversal="auto",
     allow_reversal=False,
+    param="registration",
 ):
     """Validate registration settings for SPHARM/DHA-style estimators.
 
@@ -407,6 +408,8 @@ def validate_registration(
         :func:`validate_reversal`.
     allow_reversal : bool, default=False
         Whether this estimator's ``first_order`` can reverse it.
+    param : str, default="registration"
+        The name of the estimator's method argument, which the messages use.
 
     Raises
     ------
@@ -417,7 +420,7 @@ def validate_registration(
         For reserved methods, unimplemented ``first_order``,
         ``return_transform``, or ``reflect=True``.
     """
-    validate_method_name(method)
+    validate_method_name(method, param=param)
     # Each argument's own values are checked whatever the method: a mistake
     # shows before registration is switched on.
     validate_values(
@@ -430,7 +433,7 @@ def validate_registration(
     )
     if method is None:
         if return_transform:
-            raise ValueError("return_transform requires registration != None.")
+            raise ValueError(f"return_transform requires {param} != None.")
         return
     if reflect:
         raise NotImplementedError(REFLECT_NOT_IMPLEMENTED)
@@ -443,17 +446,21 @@ def validate_registration(
         align_parameter=align_parameter,
     )
     validate_reversal(
-        reversal, method, align_parameter=align_parameter, allow=allow_reversal
+        reversal,
+        method,
+        align_parameter=align_parameter,
+        allow=allow_reversal,
+        param=param,
     )
     if method == "first_order" and not allow_first_order:
         raise NotImplementedError(
-            "registration='first_order' is not yet implemented for this "
-            "estimator; use registration='moment' or registration=None."
+            f"{param}='first_order' is not yet implemented for this "
+            f"estimator; use {param}='moment' or {param}=None."
         )
     if n_dim not in (2, 3):
         raise ValueError(
-            f"registration='{method}' applies to 2D/3D shape data only; got "
-            f"n_dim={n_dim}. Use registration=None for non-shape data "
+            f"{param}='{method}' applies to 2D/3D shape data only; got "
+            f"n_dim={n_dim}. Use {param}=None for non-shape data "
             "(normalization of n-D fields belongs to a separate interface)."
         )
     validate_sign_axes(
@@ -463,7 +470,7 @@ def validate_registration(
     if scale_method not in allowed:
         raise ValueError(
             f"scale_method='{scale_method}' is not valid for "
-            f"registration='{method}'; valid options: "
+            f"{param}='{method}'; valid options: "
             f"{sorted(str(m) for m in allowed)}."
         )
     if return_transform:
@@ -472,8 +479,11 @@ def validate_registration(
         )
 
 
-def validate_method_name(method, *, allow_auto=False):
+def validate_method_name(method, *, allow_auto=False, param="registration"):
     """Validate a registration method's name.
+
+    ``param`` is the name of the estimator's method argument, which the
+    messages use.
 
     Raises
     ------
@@ -484,12 +494,12 @@ def validate_method_name(method, *, allow_auto=False):
     """
     if method not in _VALID_REGISTRATIONS and not (allow_auto and method == "auto"):
         raise ValueError(
-            f"registration must be one of "
+            f"{param} must be one of "
             f"{sorted(str(m) for m in _VALID_REGISTRATIONS)}, got '{method}'"
         )
     if method in _RESERVED_REGISTRATIONS:
         raise NotImplementedError(
-            f"registration='{method}' is reserved and not implemented yet."
+            f"{param}='{method}' is reserved and not implemented yet."
         )
 
 
@@ -744,7 +754,9 @@ def parameter_scores(shift, patterns):
     return scores
 
 
-def validate_reversal(reversal, method, *, align_parameter=True, allow=True):
+def validate_reversal(
+    reversal, method, *, align_parameter=True, allow=True, param="registration"
+):
     """Validate ``reversal`` for a resolved registration ``method``.
 
     Parameters
@@ -758,6 +770,8 @@ def validate_reversal(reversal, method, *, align_parameter=True, allow=True):
     allow : bool, default=True
         Whether the estimator's ``first_order`` can reverse its
         parameterization (curves and disks; not the sphere).
+    param : str, default="registration"
+        The name of the estimator's method argument, which the messages use.
 
     Raises
     ------
@@ -772,7 +786,7 @@ def validate_reversal(reversal, method, *, align_parameter=True, allow=True):
         return
     if method == "moment":
         raise ValueError(
-            "registration='moment' keeps the parameterization of the input and "
+            f"{param}='moment' keeps the parameterization of the input and "
             "takes reversal='auto' only."
         )
     if not allow:
@@ -903,6 +917,7 @@ def resolve_invariance(
     reversal,
     sign_method,
     first_order_keeps_scale,
+    param="registration",
 ):
     """Resolve ``invariant_to`` together with the other registration settings.
 
@@ -928,6 +943,8 @@ def resolve_invariance(
         As the estimators take them.
     first_order_keeps_scale : bool
         Whether this estimator's ``first_order`` can keep the size.
+    param : str, default="registration"
+        The name of the estimator's method argument, which the messages use.
 
     Returns
     -------
@@ -981,17 +998,17 @@ def resolve_invariance(
     if resolved is None:
         if method is None:
             raise ValueError(
-                f"registration=None runs no method, and removing {needs_method} "
-                "needs one. Pass registration='auto' or name a method."
+                f"{param}=None runs no method, and removing {needs_method} "
+                f"needs one. Pass {param}='auto' or name a method."
             )
         raise ValueError(
             f"Removing {needs_method} needs a registration method, and "
-            f"registration='auto' resolves to none for these data "
+            f"{param}='auto' resolves to none for these data "
             f"(n_dim={n_dim}). Name a method that applies to them."
         )
     if resolved in _RESERVED_REGISTRATIONS:
         raise NotImplementedError(
-            f"registration='{resolved}' is reserved and not implemented yet."
+            f"{param}='{resolved}' is reserved and not implemented yet."
         )
     if "translation" not in requested:
         raise NotImplementedError(
@@ -1000,15 +1017,15 @@ def resolve_invariance(
         )
     if keeps_scale and resolved == "first_order" and not first_order_keeps_scale:
         raise NotImplementedError(
-            "Keeping the size with registration='first_order' is not "
+            f"Keeping the size with {param}='first_order' is not "
             "implemented for this estimator. Add 'scale' to invariant_to, or "
-            "use registration='moment'."
+            f"use {param}='moment'."
         )
     parameter_groups = [g for g in requested if g in PARAMETER_GROUPS]
     if parameter_groups and resolved == "moment":
         raise ValueError(
-            "registration='moment' keeps the parameterization of the input and "
-            f"removes no parameter group. Use registration='first_order', or "
+            f"{param}='moment' keeps the parameterization of the input and "
+            f"removes no parameter group. Use {param}='first_order', or "
             f"leave {parameter_groups} out of invariant_to."
         )
     if parameter_groups and not align_parameter:
@@ -2055,6 +2072,9 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         The groups that registration removes; concrete registrations state
         the names they accept and what ``"auto"`` resolves to.
     """
+
+    # The name of the method argument, which messages use.
+    _method_param = "method"
 
     def __init__(
         self,

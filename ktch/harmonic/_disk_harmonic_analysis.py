@@ -310,6 +310,9 @@ class DiskHarmonicAnalysis(
 
     """
 
+    # The name of the method argument, which messages use.
+    _method_param = "registration"
+
     def __init__(
         self,
         n_harmonics=10,
@@ -611,16 +614,68 @@ class DiskHarmonicAnalysis(
         return np.moveaxis(X_coords, 1, -1)
 
 
-class _DiskHarmonicRegistration(_BaseHarmonicRegistration):
-    """Registration of flat DHA coefficient vectors.
+class DiskHarmonicRegistration(_BaseHarmonicRegistration):
+    """Registration of disk harmonic coefficients.
 
     The registration that :class:`DiskHarmonicAnalysis` applies, as a step of
     its own: ``DiskHarmonicAnalysis(registration=m, **kw)`` gives the output of
     ``DiskHarmonicAnalysis(registration=None)`` followed by this class with
-    ``method=m`` and the same ``kw``. The parameters are those of
-    :class:`DiskHarmonicAnalysis`, with ``method`` for ``registration``;
-    ``n_harmonics`` is inferred from the input width,
-    ``n_dim * (n_harmonics + 1) ** 2``.
+    ``method=m`` and the same ``kw``. It maps flat coefficient vectors to
+    registered ones in the same layout. ``n_harmonics`` is inferred from the
+    input width, ``n_dim * (n_harmonics + 1) ** 2``.
+
+    Parameters
+    ----------
+    n_dim : int, default=3
+        Codomain dimension of the surfaces.
+    method : {"auto", None, "first_order", "moment"}, default="auto"
+        Registration method: ``registration`` of :class:`DiskHarmonicAnalysis`.
+    scale : bool, default=True
+        Whether registration removes the size.
+    scale_method : str or None, default=None
+        Size measure; see :class:`DiskHarmonicAnalysis`.
+    align_parameter : bool, default=True
+        Whether ``"first_order"`` aligns the parameter domain as well as the
+        codomain; see :class:`DiskHarmonicAnalysis`.
+    reflect : bool, default=False
+        Reserved; ``True`` raises ``NotImplementedError``.
+    return_transform : bool, default=False
+        Reserved; ``True`` raises ``NotImplementedError``.
+    n_jobs : int, default=None
+        Number of parallel jobs over samples.
+    verbose : int, default=0
+        Verbosity level.
+    invariant_to : "auto" or tuple of str, default="auto"
+        The groups that registration removes; see :class:`DiskHarmonicAnalysis`.
+    reversal : {"auto", "never", "align"}, default="auto"
+        Whether ``"first_order"`` may reverse the parameterization; see
+        :class:`DiskHarmonicAnalysis`.
+    sign_method : {"auto", "parameter", "codomain", "shape"}, default="auto"
+        How the element of the residual group is chosen; see
+        :class:`DiskHarmonicAnalysis`.
+    sign_axes : sequence of int or None, default=None
+        The axes whose skewness ``sign_method="shape"`` makes positive, in
+        the order it tries them.
+    flip : None or sequence of int, default=None
+        An element of the residual group applied after ``sign_method``.
+
+    Attributes
+    ----------
+    n_features_in_ : int
+        Number of features seen during ``fit``.
+
+    See Also
+    --------
+    DiskHarmonicAnalysis : The descriptor whose registration this is.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from ktch.harmonic import DiskHarmonicRegistration
+    >>> coeffs = np.random.default_rng(0).standard_normal((4, 3 * (3 + 1) ** 2))
+    >>> registered = DiskHarmonicRegistration().fit_transform(coeffs)
+    >>> registered.shape
+    (4, 48)
     """
 
     def _invariance(self, l_max=None):
@@ -774,7 +829,7 @@ def _dha_invariance(est, method, n_max):
     ``n_max`` the degree ``"auto"`` reads. The values are checked first, in
     the order :func:`validate_registration` checks them.
     """
-    validate_method_name(method, allow_auto=True)
+    validate_method_name(method, allow_auto=True, param=est._method_param)
     validate_values(
         sign_method=est.sign_method,
         sign_axes=est.sign_axes,
@@ -784,6 +839,7 @@ def _dha_invariance(est, method, n_max):
     )
     return resolve_invariance(
         est.invariant_to,
+        param=est._method_param,
         domain="disk",
         n_dim=est.n_dim,
         method=method,
@@ -813,6 +869,7 @@ def _validate_dha_registration(est, invariance):
         normal_axis_kept=est.n_dim == 3 and invariance.reversal != "align",
         reversal=invariance.reversal,
         allow_reversal=True,
+        param=est._method_param,
     )
     if "scale" in invariance.removed and est.scale_method not in _SCALE_METHODS:
         raise ValueError(
@@ -908,7 +965,7 @@ def _register_dha_coef(
     """Register one flat DHA coefficient vector with the resolved ``method``.
 
     The kernel of :class:`DiskHarmonicAnalysis` and
-    :class:`_DiskHarmonicRegistration`.
+    :class:`DiskHarmonicRegistration`.
 
     Returns
     -------
