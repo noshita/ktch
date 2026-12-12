@@ -1668,6 +1668,27 @@ class TestDHARegistrationStep:
             DiskHarmonicRegistration(n_dim=3).fit(np.ones((2, 3 * 24)))
 
 
+class TestDHARegistrationInverse:
+    """The registration step maps registered coefficients to themselves."""
+
+    @staticmethod
+    def _raw():
+        return np.random.default_rng(0).standard_normal((6, 3 * (3 + 1) ** 2))
+
+    def test_inverse_transform_returns_the_input(self):
+        raw = self._raw()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reg = DiskHarmonicRegistration().fit(raw)
+            registered = reg.transform(raw)
+        assert_array_equal(reg.inverse_transform(registered), registered)
+
+    def test_another_width_raises(self):
+        reg = DiskHarmonicRegistration(method=None).fit(self._raw())
+        with pytest.raises(ValueError, match="features"):
+            reg.inverse_transform(np.zeros((2, 27)))
+
+
 # DiskHarmonicRegistration requires n_features == n_dim * (n_harmonics + 1)**2.
 # sklearn checks use test data whose width violates this domain constraint,
 # so we xfail those checks.

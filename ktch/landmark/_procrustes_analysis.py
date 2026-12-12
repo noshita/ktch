@@ -358,6 +358,28 @@ class GeneralizedProcrustesAnalysis(
 
         return X_aligned.reshape(n_specimen, n_landmarks * n_dim)
 
+    def inverse_transform(self, X):
+        """Return aligned configurations in the layout ``fit`` took.
+
+        Aligned configurations already have that layout, ``(n_specimens,
+        n_landmarks * n_dim)``, and map to themselves: their pose, size and
+        sliding are not restored. A :class:`~sklearn.pipeline.Pipeline` runs
+        ``inverse_transform`` through this step, for example to turn
+        principal component scores back into configurations.
+
+        Parameters
+        ----------
+        X : array-like, shape (n_specimens, n_landmarks * n_dim)
+            Aligned configurations.
+
+        Returns
+        -------
+        X_original : ndarray, shape (n_specimens, n_landmarks * n_dim)
+            ``X`` as an array.
+        """
+        check_is_fitted(self)
+        return validate_data(self, X, dtype="float64", reset=False)
+
     def _fit_shape(self, X, meshes=None):
         X_orig = np.array(X, dtype=np.float64, copy=True)
         # Per-specimen centering translation and centroid size; meshes must

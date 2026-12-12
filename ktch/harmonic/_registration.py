@@ -2190,6 +2190,28 @@ class _BaseRegistration(TransformerMixin, BaseEstimator):
         self._warn_records([record for _, record in results])
         return np.stack([coef for coef, _ in results])
 
+    def inverse_transform(self, X):
+        """Return registered descriptors unchanged.
+
+        Registered descriptors are descriptors in the input's layout: the
+        representatives that registration chose. Without a record of what it
+        removed they map to themselves, and a
+        :class:`~sklearn.pipeline.Pipeline` runs ``inverse_transform``
+        through this step.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Registered descriptors, same width as seen in ``fit``.
+
+        Returns
+        -------
+        X_original : ndarray of shape (n_samples, n_features)
+            ``X`` as an array.
+        """
+        check_is_fitted(self)
+        return validate_data(self, X, dtype="float64", reset=False)
+
 
 class _BaseHarmonicRegistration(OneToOneFeatureMixin, _BaseRegistration):
     """Base for harmonic-coefficient registration (coef -> coef).

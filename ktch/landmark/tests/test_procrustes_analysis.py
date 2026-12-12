@@ -3,6 +3,9 @@ import pandas as pd
 import pytest
 import scipy as sp
 from numpy.testing import assert_array_almost_equal, assert_array_equal
+from sklearn.decomposition import PCA
+from sklearn.exceptions import NotFittedError
+from sklearn.pipeline import make_pipeline
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
 from ktch.datasets import load_landmark_mosquito_wings
@@ -26,6 +29,31 @@ def test_gpa_shape():
     X_transformed = gpa.fit_transform(X)
 
     assert X.shape == X_transformed.shape
+
+
+class TestInverseTransform:
+    """GPA maps aligned configurations to themselves, in the layout fit took."""
+
+    def test_returns_the_aligned_configurations(self):
+        gpa = GeneralizedProcrustesAnalysis()
+        aligned = gpa.fit_transform(X)
+        assert_array_equal(gpa.inverse_transform(aligned), aligned)
+
+    def test_a_pipeline_runs_inverse_transform_through_it(self):
+        pipe = make_pipeline(GeneralizedProcrustesAnalysis(), PCA(n_components=5))
+        scores = pipe.fit_transform(X)
+        back = pipe.inverse_transform(scores)
+        assert back.shape == X.shape
+        assert_array_almost_equal(back, pipe[1].inverse_transform(scores))
+
+    def test_another_width_raises(self):
+        gpa = GeneralizedProcrustesAnalysis().fit(X)
+        with pytest.raises(ValueError, match="features"):
+            gpa.inverse_transform(np.zeros((2, 10)))
+
+    def test_before_fit_raises(self):
+        with pytest.raises(NotFittedError):
+            GeneralizedProcrustesAnalysis().inverse_transform(X)
 
 
 @pytest.mark.parametrize("n_dim", [2, 3])

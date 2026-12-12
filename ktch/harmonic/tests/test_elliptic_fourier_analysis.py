@@ -14,6 +14,8 @@ from numpy.testing import (
 )
 from scipy.interpolate import make_interp_spline
 from scipy.stats import wasserstein_distance_nd
+from sklearn.decomposition import PCA
+from sklearn.pipeline import make_pipeline
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
 from ktch.datasets import load_outline_mosquito_wings
@@ -3743,6 +3745,36 @@ class TestEFARegistrationStep:
     def test_return_transform_is_reserved(self):
         with pytest.raises(NotImplementedError, match="return_transform"):
             EllipticFourierRegistration(return_transform=True).fit(np.ones((2, 36)))
+
+
+class TestEFARegistrationInverse:
+    """The registration step maps registered coefficients to themselves."""
+
+    @staticmethod
+    def _raw():
+        coords = load_outline_mosquito_wings().coords[:6]
+        return EllipticFourierAnalysis(n_harmonics=8, registration=None).fit_transform(
+            coords
+        )
+
+    def test_inverse_transform_returns_the_input(self):
+        raw = self._raw()
+        reg = EllipticFourierRegistration().fit(raw)
+        registered = reg.transform(raw)
+        assert_array_equal(reg.inverse_transform(registered), registered)
+
+    def test_a_pipeline_runs_inverse_transform_through_it(self):
+        raw = self._raw()
+        pipe = make_pipeline(EllipticFourierRegistration(), PCA(n_components=6))
+        scores = pipe.fit_transform(raw)
+        assert_allclose(
+            pipe.inverse_transform(scores), pipe[0].transform(raw), atol=1e-12
+        )
+
+    def test_another_width_raises(self):
+        reg = EllipticFourierRegistration().fit(self._raw())
+        with pytest.raises(ValueError, match="features"):
+            reg.inverse_transform(np.zeros((2, 8)))
 
 
 # EllipticFourierRegistration requires n_features == 2 * n_dim * (n_harmonics + 1).
