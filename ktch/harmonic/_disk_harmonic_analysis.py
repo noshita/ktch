@@ -33,6 +33,7 @@ from sklearn.base import (
 from sklearn.utils.parallel import Parallel, delayed
 
 from ._elliptic_fourier_analysis import _zero_area_message, rotation_matrix_2d
+from ._parameterization import check_parameterization
 from ._registration import (
     _DEGREE1_RATIO_TOL,
     _SIGN_TOL,
@@ -81,6 +82,11 @@ class DiskHarmonicAnalysis(
         Any positive integer is supported; ``2``/``3`` are the common
         planar/surface mappings and ``1`` corresponds to a scalar field on
         the disk.
+    parameterization : {"auto", "precomputed"}, default="auto"
+        How the disk parameterization ``r_theta`` of each sample is obtained.
+        DHA computes none, so both values require ``r_theta``, passed to
+        ``transform`` or routed to this step. Other values raise
+        ``ValueError``.
     invariant_to : "auto" or tuple of str, default="auto"
         The groups that registration removes: moving the input by any element
         of a listed group leaves the output unchanged. ``"translation"``,
@@ -318,6 +324,7 @@ class DiskHarmonicAnalysis(
         verbose=0,
         *,
         invariant_to="auto",
+        parameterization="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
@@ -326,6 +333,7 @@ class DiskHarmonicAnalysis(
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
         self.invariant_to = invariant_to
+        self.parameterization = parameterization
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -457,6 +465,12 @@ class DiskHarmonicAnalysis(
         if self.n_dim < 1:
             raise ValueError(f"n_dim must be a positive integer, got {self.n_dim}")
 
+        check_parameterization(
+            self.parameterization,
+            methods=(),
+            routed=r_theta,
+            name="r_theta",
+        )
         if r_theta is None:
             raise ValueError(
                 "r_theta is required for DiskHarmonicAnalysis.transform(). "

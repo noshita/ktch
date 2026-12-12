@@ -32,6 +32,7 @@ from sklearn.base import (
 from sklearn.utils.parallel import Parallel, delayed
 
 from .._warnings import user_stacklevel
+from ._parameterization import check_parameterization
 from ._registration import (
     _DEGREE1_RATIO_TOL,
     _SIGN_TOL,
@@ -99,6 +100,12 @@ class EllipticFourierAnalysis(
         parameter ``t`` is required and must be supplied explicitly (e.g.
         derived from the corresponding shape); it is not inferred from the
         codomain values.
+    parameterization : {"auto", "precomputed", "arc_length"}, default="auto"
+        How the parameter ``t`` of each outline is obtained. ``"auto"`` uses
+        ``t`` where it is passed to ``transform`` and computes the arc length
+        otherwise, for ``n_dim`` in ``(2, 3)`` only. ``"precomputed"``
+        requires ``t``. ``"arc_length"`` computes the arc length in any
+        ``n_dim``, and raises ``ValueError`` when ``t`` is passed as well.
     invariant_to : "auto" or tuple of str, default="auto"
         The groups that registration removes: moving the input by any element
         of a listed group leaves the output unchanged. ``"translation"``,
@@ -402,6 +409,7 @@ class EllipticFourierAnalysis(
         return_orientation_scale: bool = False,
         *,
         invariant_to="auto",
+        parameterization="auto",
         reversal: str = "auto",
         sign_method: str = "auto",
         sign_axes=None,
@@ -410,6 +418,7 @@ class EllipticFourierAnalysis(
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
         self.invariant_to = invariant_to
+        self.parameterization = parameterization
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -563,8 +572,8 @@ class EllipticFourierAnalysis(
             whose last point does not repeat the first, and in ``[0, T]``
             for one that does. A decreasing ``t`` raises ``ValueError``;
             ``t[0] <= 0`` on an outline that is not closed warns, once per
-            call. If ``None``, arc-length parameterization is computed
-            automatically.
+            call. If ``None``, the arc length is computed (see
+            ``parameterization``).
 
         Returns
         -------
@@ -598,6 +607,12 @@ class EllipticFourierAnalysis(
         invariance, scale_method, return_extras = self._resolve_registration()
         self._validate_registration(invariance, scale_method, return_extras)
 
+        check_parameterization(
+            self.parameterization,
+            methods=("arc_length",),
+            routed=t,
+            name="t",
+        )
         if t is None:
             t_ = [None] * len(X)
         else:
@@ -733,7 +748,11 @@ class EllipticFourierAnalysis(
         """
         n_harmonics = self.n_harmonics
 
-        if t is None and self.n_dim not in (2, 3):
+        if (
+            t is None
+            and self.n_dim not in (2, 3)
+            and self.parameterization != "arc_length"
+        ):
             raise ValueError(
                 "Automatic arc-length parameterization is only available for "
                 f"n_dim in (2, 3); got n_dim={self.n_dim}. For n_dim=1 or "

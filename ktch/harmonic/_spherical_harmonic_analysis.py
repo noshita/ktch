@@ -32,6 +32,7 @@ from sklearn.base import (
 )
 from sklearn.utils.parallel import Parallel, delayed
 
+from ._parameterization import check_parameterization
 from ._registration import (
     _DEGREE1_RATIO_TOL,
     _SIGN_TOL,
@@ -103,6 +104,11 @@ class SphericalHarmonicAnalysis(
         of the :math:`\mathbb{R}^D`-valued function expanded on the sphere.
         Any positive integer is supported; ``3`` is the common surface
         mapping and ``1`` corresponds to a scalar field on the sphere.
+    parameterization : {"auto", "precomputed"}, default="auto"
+        How the spherical parameterization ``theta_phi`` of each sample is
+        obtained. SPHARM computes none, so both values require
+        ``theta_phi``, passed to ``transform`` or routed to this step. Other
+        values raise ``ValueError``.
     invariant_to : "auto" or tuple of str, default="auto"
         The groups that registration removes: moving the input by any element
         of a listed group leaves the output unchanged. ``"translation"``,
@@ -294,6 +300,7 @@ class SphericalHarmonicAnalysis(
         verbose=0,
         *,
         invariant_to="auto",
+        parameterization="auto",
         reversal="auto",
         sign_method="auto",
         sign_axes=None,
@@ -302,6 +309,7 @@ class SphericalHarmonicAnalysis(
         self.n_harmonics = n_harmonics
         self.n_dim = n_dim
         self.invariant_to = invariant_to
+        self.parameterization = parameterization
         self.registration = registration
         self.scale = scale
         self.scale_method = scale_method
@@ -458,6 +466,12 @@ class SphericalHarmonicAnalysis(
         X_transformed: array-like of shape (n_samples, n_coefficients)
             Returns the array-like of SPHARM coefficients.
         """
+        check_parameterization(
+            self.parameterization,
+            methods=(),
+            routed=theta_phi,
+            name="theta_phi",
+        )
         if theta_phi is None:
             raise ValueError(
                 "theta_phi is required for SphericalHarmonicAnalysis.transform(). "
